@@ -83,8 +83,10 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
                 onEditDict: { [weak self] in self?.editDictionary() },
                 onReloadDict: { [weak self] in self?.reloadDictionary() },
                 onOpenPermissions: { [weak self] in self?.showOnboarding() },
+                onOpenGitHub: { [weak self] in self?.openGitHub() },
                 onQuit: { [weak self] in self?.quitApp() },
                 getSnapshot: { [weak self] in self?.makeSnapshot() ?? MenuSnapshot(
+                    appVersion: SayItCoreVersion.current,
                     modelStatus: "", activeModel: .large17B, hotkeysDisplay: "", hotkey1: "", hotkey2: "",
                     hudVisible: true, soundEnabled: true, restoreClipboard: true,
                     launchAtLogin: false, sessionActive: false, dictCount: 0
@@ -319,6 +321,12 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
         hud.showMessage("✓ 词典已重载 (\(dictionary.count()) 条)", autoHideAfter: 1.8)
     }
 
+    private func openGitHub() {
+        if let url = URL(string: "https://github.com/lihuacai168/sayit") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     private func quitApp() {
         hotkeyBridge?.stop()
         session?.close()
@@ -327,7 +335,10 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
 
     private func makeSnapshot() -> MenuSnapshot {
         let cfg = settingsStore.current
+        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return MenuSnapshot(
+            appVersion: (version?.isEmpty == false) ? version! : SayItCoreVersion.current,
             modelStatus: modelStatusText,
             activeModel: cfg.modelPreset,
             hotkeysDisplay: hotkeyEngine.display,

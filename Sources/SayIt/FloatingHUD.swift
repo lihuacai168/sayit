@@ -4,6 +4,7 @@ import QuartzCore
 import SayItCore
 
 struct MenuSnapshot: Sendable {
+    let appVersion: String
     let modelStatus: String
     let activeModel: ASRModelPreset
     let hotkeysDisplay: String
@@ -28,6 +29,7 @@ struct MenuCallbacks {
     let onEditDict: () -> Void
     let onReloadDict: () -> Void
     let onOpenPermissions: () -> Void
+    let onOpenGitHub: () -> Void
     let onQuit: () -> Void
     let getSnapshot: () -> MenuSnapshot
 }
@@ -344,6 +346,14 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
         permItem.target = self
         menu.addItem(permItem)
 
+        let versionItem = NSMenuItem(
+            title: "版本 v\(snap.appVersion) · GitHub ↗",
+            action: #selector(handleOpenGitHub),
+            keyEquivalent: ""
+        )
+        versionItem.target = self
+        menu.addItem(versionItem)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "退出 SayIt", action: #selector(handleQuit), keyEquivalent: "q")
@@ -363,5 +373,6 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
     @objc private func handleEditDict() { callbacks?.onEditDict() }
     @objc private func handleReloadDict() { callbacks?.onReloadDict() }
     @objc private func handleOpenPermissions() { callbacks?.onOpenPermissions() }
+    @objc private func handleOpenGitHub() { callbacks?.onOpenGitHub() }
     @objc private func handleQuit() { callbacks?.onQuit() }
 }
