@@ -24,6 +24,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Cache Xcode SPM checkouts & DerivedData
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/checkouts-xcode
+            .build-xcode
+          key: xcode-release-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: |
+            xcode-release-${{ runner.os }}-
+
       - name: Resolve version tag
         id: meta
         run: |
@@ -42,8 +52,14 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
           fi
 
-      - name: Run unit tests
-        run: swift test --filter SayItCoreTests
+      - name: Run SayItCore unit tests (reusing Xcode cache)
+        run: |
+          xcodebuild test \
+            -scheme SayIt-Package \
+            -only-testing:SayItCoreTests \
+            -destination "platform=macOS,arch=arm64" \
+            -derivedDataPath .build-xcode \
+            -clonedSourcePackagesDirPath .build/checkouts-xcode
 
       - name: Build and sign SayIt.app
         env:
