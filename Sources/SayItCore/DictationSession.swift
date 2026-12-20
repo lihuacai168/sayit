@@ -218,10 +218,9 @@ public final class DictationSession: @unchecked Sendable {
                 return
             }
 
-            let finalText = dictionary.apply(to: rawText)
-            inserter.insert(finalText, restoreClipboard: settings.restoreClipboard)
+            inserter.insert(rawText, restoreClipboard: settings.restoreClipboard)
             feedback.onSessionEvent(.transcribed(
-                text: finalText,
+                text: rawText,
                 rawText: rawText,
                 durationSecs: duration,
                 elapsedSecs: elapsed

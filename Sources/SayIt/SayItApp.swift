@@ -318,7 +318,7 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
 
     private func reloadDictionary() {
         _ = dictionary.reload(force: true)
-        hud.showMessage("✓ 词典已重载 (\(dictionary.count()) 条)", autoHideAfter: 1.8)
+        hud.showMessage("✓ 热词已重载 (\(dictionary.count()) 个)", autoHideAfter: 1.8)
     }
 
     private func openGitHub() {

@@ -16,7 +16,7 @@
   - 首次启动自带 **权限 + 模型一站式引导页**（麦克风 / 辅助功能 / 输入监控 / 模型下载进度与重试），全部就绪后即开即用；
   - 智能静音裁剪与长停顿压缩（`AudioProcessing.compactAudioSilence`）；
   - `NSPasteboard` + `Cmd+V` 极速上屏并支持自动恢复剪贴板；
-  - 热更新个人词典（`~/Library/Application Support/SayIt/dictionary.json`），支持文本替换规则与识别热词。
+  - 热更新个人热词（`~/Library/Application Support/SayIt/dictionary.json`），自动传入模型上下文提升专有名词识别率。
 
 ## 系统要求
 - **macOS 15.0 (Sequoia) 或更高版本**
@@ -76,14 +76,11 @@ open /Applications/SayIt.app
 ## 使用说明
 1. **首次启动权限引导**：打开 `SayIt.app` 后会自动弹出权限引导页，依次授予 **麦克风**、**辅助功能**、**输入监控** 3 项权限即可开始使用。
 2. **开始说话**：按下快捷键（默认 **`Left Ctrl + Z`**）开始录音，说完再按一次立即转写并粘贴到当前光标处。
-3. **自定义词典与热词**：在顶部菜单栏点击「编辑词典...」打开 `~/Library/Application Support/SayIt/dictionary.json`，将 `"enabled"` 改为 `true` 即可热生效：
+3. **自定义热词**：在顶部菜单栏点击「编辑热词...」打开 `~/Library/Application Support/SayIt/dictionary.json`，将 `"enabled"` 改为 `true` 即可热生效：
    ```json
    {
      "enabled": true,
-     "hotwords": ["Gemini", "Claude", "Swift", "MLX"],
-     "replacements": {
-       "sense voice": "SenseVoice"
-     }
+     "hotwords": ["Gemini", "Claude", "Swift", "MLX"]
    }
    ```
 

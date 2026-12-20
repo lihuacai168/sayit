@@ -334,11 +334,11 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let editDict = NSMenuItem(title: "编辑词典 (已启用 \(snap.dictCount) 条)...", action: #selector(handleEditDict), keyEquivalent: "")
+        let editDict = NSMenuItem(title: "编辑热词 (已启用 \(snap.dictCount) 个)...", action: #selector(handleEditDict), keyEquivalent: "")
         editDict.target = self
         menu.addItem(editDict)
 
-        let reloadDict = NSMenuItem(title: "重新加载词典", action: #selector(handleReloadDict), keyEquivalent: "")
+        let reloadDict = NSMenuItem(title: "重新加载热词", action: #selector(handleReloadDict), keyEquivalent: "")
         reloadDict.target = self
         menu.addItem(reloadDict)
 
