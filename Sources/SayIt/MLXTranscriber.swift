@@ -1,5 +1,5 @@
 import Foundation
-import Qwen3ASR
+@preconcurrency import Qwen3ASR
 import SayItCore
 
 /// Actor-isolated in-process MLX GPU transcriber supporting Qwen3-ASR 1.7B-8bit and 0.6B-4bit.
