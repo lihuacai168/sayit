@@ -1,18 +1,44 @@
 import AppKit
+import SayItCore
 import SwiftUI
 
 @MainActor
 final class OnboardingState: ObservableObject {
     @Published var snapshot: PermissionSnapshot = PermissionsManager.currentSnapshot()
     @Published var needsRelaunch: Bool = false
+    @Published var selectedModel: ASRModelPreset
+    @Published var useHFMirror: Bool
+    @Published var modelState: MLXTranscriber.LoadState
 
     private var timer: Timer?
     private let onActivate: () -> Bool
+    private let onSelectModel: (ASRModelPreset, Bool) -> Void
+    private let onRetryDownload: (Bool) -> Void
+    private let onToggleMirror: (Bool) -> Void
     private let onComplete: () -> Void
 
-    init(onActivate: @escaping () -> Bool, onComplete: @escaping () -> Void) {
+    init(
+        initialModel: ASRModelPreset,
+        initialUseMirror: Bool,
+        initialModelState: MLXTranscriber.LoadState,
+        onActivate: @escaping () -> Bool,
+        onSelectModel: @escaping (ASRModelPreset, Bool) -> Void,
+        onRetryDownload: @escaping (Bool) -> Void,
+        onToggleMirror: @escaping (Bool) -> Void,
+        onComplete: @escaping () -> Void
+    ) {
+        self.selectedModel = initialModel
+        self.useHFMirror = initialUseMirror
+        self.modelState = initialModelState
         self.onActivate = onActivate
+        self.onSelectModel = onSelectModel
+        self.onRetryDownload = onRetryDownload
+        self.onToggleMirror = onToggleMirror
         self.onComplete = onComplete
+    }
+
+    var canFinish: Bool {
+        snapshot.allGranted && modelState.isReady
     }
 
     func startPolling() {
@@ -30,16 +56,30 @@ final class OnboardingState: ObservableObject {
         timer = nil
     }
 
+    func updateModelState(_ newState: MLXTranscriber.LoadState) {
+        modelState = newState
+        selectedModel = newState.preset
+    }
+
+    func chooseModel(_ preset: ASRModelPreset) {
+        selectedModel = preset
+        onSelectModel(preset, useHFMirror)
+    }
+
+    func setMirror(_ enabled: Bool) {
+        useHFMirror = enabled
+        onToggleMirror(enabled)
+    }
+
+    func retryModelDownload() {
+        onRetryDownload(useHFMirror)
+    }
+
     func refresh() {
         let latest = PermissionsManager.currentSnapshot()
         snapshot = latest
         if latest.allGranted {
-            if onActivate() {
-                needsRelaunch = false
-            } else {
-                // macOS TCC often requires restarting the app after Input Monitoring is first enabled
-                needsRelaunch = true
-            }
+            needsRelaunch = !onActivate()
         } else {
             needsRelaunch = false
         }
@@ -62,14 +102,14 @@ private struct OnboardingView: View {
     @ObservedObject var state: OnboardingState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
                 Text("🎙")
                     .font(.system(size: 36))
                 VStack(alignment: .leading, spacing: 4) {
                     Text("欢迎使用 SayIt")
                         .font(.title2.bold())
-                    Text("完成以下 3 项系统权限授权后，快捷键录音与自动上屏即可正常启动。")
+                    Text("完成系统权限授权与离线语音模型准备后，即可随时按下快捷键语音输入。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -77,7 +117,7 @@ private struct OnboardingView: View {
 
             Divider()
 
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 PermissionRow(
                     title: "1. 麦克风权限",
                     description: "用于录制你的语音并在本地通过 Apple Silicon MLX 转写。",
@@ -106,41 +146,193 @@ private struct OnboardingView: View {
                 ) {
                     PermissionsManager.requestInputMonitoring()
                 }
+
+                ModelSetupCard(state: state)
             }
 
             Divider()
 
             HStack {
-                if state.snapshot.allGranted {
-                    if state.needsRelaunch {
-                        Label("权限已全部开启，需重启一次使输入监控生效", systemImage: "arrow.clockwise.circle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                    } else {
-                        Label("所有权限已就绪！", systemImage: "checkmark.circle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.green)
-                    }
-                } else {
-                    Text("已完成 \(state.snapshot.grantedCount) / 3 项授权（开启开关后此处会自动刷新）")
-                        .font(.footnote)
+                statusFooter
+                Spacer()
+                Button {
+                    state.finishOrRelaunch()
+                } label: {
+                    Text(state.needsRelaunch ? "立即重启生效" : "开始使用 SayIt")
+                        .frame(minWidth: 132)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!state.canFinish)
+            }
+        }
+        .padding(24)
+        .frame(width: 560)
+    }
+
+    @ViewBuilder
+    private var statusFooter: some View {
+        if !state.snapshot.allGranted {
+            Text("已完成 \(state.snapshot.grantedCount) / 3 项权限授权（开启后自动刷新）")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else if !state.modelState.isReady {
+            Label("权限已就绪，正在准备离线语音模型...", systemImage: "arrow.down.circle.fill")
+                .font(.footnote)
+                .foregroundStyle(.blue)
+        } else if state.needsRelaunch {
+            Label("全部就绪，需重启一次使输入监控生效", systemImage: "arrow.clockwise.circle.fill")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+        } else {
+            Label("权限与离线模型已全部就绪！", systemImage: "checkmark.circle.fill")
+                .font(.footnote)
+                .foregroundStyle(.green)
+        }
+    }
+}
+
+private struct ModelSetupCard: View {
+    @ObservedObject var state: OnboardingState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: statusIcon)
+                    .font(.system(size: 20))
+                    .foregroundStyle(statusColor)
+                    .frame(width: 26)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("4. 离线语音模型 (MLX GPU)")
+                        .font(.headline)
+                    Text("首次使用会自动下载到本地，之后完全离线运行，随时可在菜单栏切换。")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
-                Button {
-                    state.finishOrRelaunch()
-                } label: {
-                    Text(state.needsRelaunch ? "立即重启生效" : "开始使用 SayIt")
-                        .frame(minWidth: 128)
+                if case .ready(_, let loadMs) = state.modelState {
+                    Text("已就绪 (\(loadMs)ms)")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(.green.opacity(0.12), in: Capsule())
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!state.snapshot.allGranted)
+            }
+
+            HStack(spacing: 10) {
+                ForEach(ASRModelPreset.allCases) { preset in
+                    let isSelected = state.selectedModel == preset
+                    Button {
+                        state.chooseModel(preset)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                                Text(preset.displayName)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                            }
+                            Text(preset.sizeHint)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 22)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(
+                            isSelected ? Color.accentColor.opacity(0.1) : Color(nsColor: .windowBackgroundColor),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(isSelected ? Color.accentColor.opacity(0.6) : Color.secondary.opacity(0.2), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            switch state.modelState {
+            case .loading(_, let progress, let message):
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: min(max(progress, 0.0), 1.0))
+                        .progressViewStyle(.linear)
+                    HStack {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(Int(progress * 100))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            case .failed(_, let reason):
+                HStack(spacing: 8) {
+                    Text("下载/加载失败：\(reason)")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("重试下载") {
+                        state.retryModelDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            case .idle:
+                HStack {
+                    Text("尚未加载模型")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("立即下载") {
+                        state.retryModelDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            case .ready:
+                EmptyView()
+            }
+
+            HStack {
+                Toggle("使用国内镜像 (hf-mirror.com) 加速下载", isOn: Binding(
+                    get: { state.useHFMirror },
+                    set: { state.setMirror($0) }
+                ))
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                Spacer()
             }
         }
-        .padding(24)
-        .frame(width: 520)
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(state.modelState.isReady ? Color.green.opacity(0.35) : Color.secondary.opacity(0.2), lineWidth: 1)
+        )
+    }
+
+    private var statusIcon: String {
+        switch state.modelState {
+        case .ready: return "checkmark.circle.fill"
+        case .failed: return "xmark.circle.fill"
+        case .loading, .idle: return "arrow.down.circle.fill"
+        }
+    }
+
+    private var statusColor: Color {
+        switch state.modelState {
+        case .ready: return .green
+        case .failed: return .red
+        case .loading, .idle: return .blue
+        }
     }
 }
 
@@ -194,16 +386,32 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var state: OnboardingState?
 
-    func show(onActivate: @escaping () -> Bool, onComplete: @escaping () -> Void) {
+    func show(
+        initialModel: ASRModelPreset,
+        initialUseMirror: Bool,
+        initialModelState: MLXTranscriber.LoadState,
+        onActivate: @escaping () -> Bool,
+        onSelectModel: @escaping (ASRModelPreset, Bool) -> Void,
+        onRetryDownload: @escaping (Bool) -> Void,
+        onToggleMirror: @escaping (Bool) -> Void,
+        onComplete: @escaping () -> Void
+    ) {
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)
             NSApplication.shared.activate(ignoringOtherApps: true)
+            state?.updateModelState(initialModelState)
             state?.refresh()
             return
         }
 
         let state = OnboardingState(
+            initialModel: initialModel,
+            initialUseMirror: initialUseMirror,
+            initialModelState: initialModelState,
             onActivate: onActivate,
+            onSelectModel: onSelectModel,
+            onRetryDownload: onRetryDownload,
+            onToggleMirror: onToggleMirror,
             onComplete: { [weak self] in
                 self?.close()
                 onComplete()
@@ -213,7 +421,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
         let hosting = NSHostingController(rootView: OnboardingView(state: state))
         let window = NSWindow(contentViewController: hosting)
-        window.title = "SayIt 权限设置"
+        window.title = "SayIt 权限与模型设置"
         window.styleMask = [.titled, .closable]
         window.isReleasedWhenClosed = false
         window.center()
@@ -225,6 +433,10 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
         NSApplication.shared.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+    }
+
+    func updateModelState(_ newState: MLXTranscriber.LoadState) {
+        state?.updateModelState(newState)
     }
 
     func close() {

@@ -27,6 +27,7 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
     private var soundPlayer: SystemSoundPlayer!
     private let onboarding = OnboardingWindowController()
 
+    private var latestModelState: MLXTranscriber.LoadState = .idle(preset: .large17B)
     private var modelStatusText: String = "Qwen3-ASR 1.7B · 加载中..."
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -37,6 +38,9 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
 
         settingsStore = SettingsStore()
         let cfg = settingsStore.current
+        latestModelState = .idle(preset: cfg.modelPreset)
+        modelStatusText = "Qwen3-ASR \(cfg.modelPreset.shortName) · 加载中..."
+
         dictionary = UserDictionary(url: dictURL) { msg in
             fputs("\(msg)\n", stderr)
         }
@@ -49,7 +53,10 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
             hotkeyEngine = try! HotkeyEngine(primary: AppSettings.defaultHotkey)
         }
 
-        transcriber = MLXTranscriber { [weak self] state in
+        transcriber = MLXTranscriber(
+            initialPreset: cfg.modelPreset,
+            useHFMirror: cfg.useHFMirror
+        ) { [weak self] state in
             Task { @MainActor [weak self] in
                 self?.handleModelState(state)
             }
@@ -67,6 +74,7 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
         hud.setupStatusBar(
             callbacks: MenuCallbacks(
                 onToggleRecord: { [weak self] in self?.handleToggleRecordRequest() },
+                onSelectModel: { [weak self] preset in self?.selectModel(preset) },
                 onToggleHUD: { [weak self] in self?.toggleHUD() },
                 onToggleSound: { [weak self] in self?.toggleSound() },
                 onToggleRestoreClipboard: { [weak self] in self?.toggleRestoreClipboard() },
@@ -77,7 +85,7 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
                 onOpenPermissions: { [weak self] in self?.showOnboarding() },
                 onQuit: { [weak self] in self?.quitApp() },
                 getSnapshot: { [weak self] in self?.makeSnapshot() ?? MenuSnapshot(
-                    modelStatus: "", hotkeysDisplay: "", hotkey1: "", hotkey2: "",
+                    modelStatus: "", activeModel: .large17B, hotkeysDisplay: "", hotkey1: "", hotkey2: "",
                     hudVisible: true, soundEnabled: true, restoreClipboard: true,
                     launchAtLogin: false, sessionActive: false, dictCount: 0
                 ) }
@@ -91,14 +99,18 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
             }
         }
 
-        // Start loading Qwen3-ASR-1.7B-8bit immediately in background
+        let hasCache = MLXTranscriber.hasLocalCache(for: cfg.modelPreset)
+
+        // Start loading the selected model immediately in background
         Task {
             await transcriber.preload()
         }
 
-        // Gate normal startup behind all 3 required macOS permissions
+        // Show onboarding if permissions are missing OR model isn't cached yet
         if PermissionsManager.currentSnapshot().allGranted, hotkeyBridge.start() {
-            // Ready immediately
+            if !hasCache {
+                showOnboarding()
+            }
         } else {
             hud.setMenuBarTitle("⚠️")
             showOnboarding()
@@ -151,20 +163,25 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
     }
 
     private func handleModelState(_ state: MLXTranscriber.LoadState) {
+        latestModelState = state
+        onboarding.updateModelState(state)
+
         switch state {
-        case .idle:
-            modelStatusText = "Qwen3-ASR 1.7B · 未加载"
-        case .loading(let progress, let message):
+        case .idle(let preset):
+            modelStatusText = "Qwen3-ASR \(preset.shortName) · 未加载"
+        case .loading(let preset, let progress, let message):
             let pct = Int(progress * 100)
-            modelStatusText = "Qwen3-ASR 1.7B · 加载 \(pct)%"
+            modelStatusText = "Qwen3-ASR \(preset.shortName) · 加载 \(pct)%"
             hud.setMenuBarTitle("⬇️")
             hud.showMessage("\(message) (\(pct)%)")
-        case .ready(let loadMs):
-            modelStatusText = "Qwen3-ASR 1.7B · 就绪 (\(loadMs)ms)"
-            hud.setMenuBarTitle("🎙")
-            hud.showMessage("✓ Qwen3-ASR 1.7B 已就绪", autoHideAfter: 2.0)
-        case .failed(let reason):
-            modelStatusText = "Qwen3-ASR 1.7B · 加载失败"
+        case .ready(let preset, let loadMs):
+            modelStatusText = "Qwen3-ASR \(preset.shortName) · 就绪 (\(loadMs)ms)"
+            if PermissionsManager.currentSnapshot().allGranted {
+                hud.setMenuBarTitle("🎙")
+            }
+            hud.showMessage("✓ Qwen3-ASR \(preset.shortName) 已就绪", autoHideAfter: 2.0)
+        case .failed(let preset, let reason):
+            modelStatusText = "Qwen3-ASR \(preset.shortName) · 加载失败"
             hud.setMenuBarTitle("⚠️")
             hud.showMessage("❌ 模型加载失败: \(reason)", autoHideAfter: 4.0)
         }
@@ -192,6 +209,17 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
     }
 
     // MARK: - Menu Actions
+
+    private func selectModel(_ preset: ASRModelPreset) {
+        let updated = settingsStore.update { $0.modelPreset = preset }
+        let hasCache = MLXTranscriber.hasLocalCache(for: preset)
+        Task {
+            await transcriber.switchModel(to: preset, useMirror: updated.useHFMirror)
+        }
+        if !hasCache {
+            showOnboarding()
+        }
+    }
 
     private func toggleHUD() {
         let updated = settingsStore.update { $0.hudEnabled.toggle() }
@@ -241,15 +269,43 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
     }
 
     private func showOnboarding() {
+        let cfg = settingsStore.current
         onboarding.show(
+            initialModel: cfg.modelPreset,
+            initialUseMirror: cfg.useHFMirror,
+            initialModelState: latestModelState,
             onActivate: { [weak self] in
                 guard let self else { return false }
                 return self.hotkeyBridge.start()
             },
+            onSelectModel: { [weak self] preset, useMirror in
+                guard let self else { return }
+                _ = self.settingsStore.update {
+                    $0.modelPreset = preset
+                    $0.useHFMirror = useMirror
+                }
+                Task {
+                    await self.transcriber.switchModel(to: preset, useMirror: useMirror)
+                }
+            },
+            onRetryDownload: { [weak self] useMirror in
+                guard let self else { return }
+                _ = self.settingsStore.update { $0.useHFMirror = useMirror }
+                Task {
+                    await self.transcriber.retryLoad(useMirror: useMirror)
+                }
+            },
+            onToggleMirror: { [weak self] useMirror in
+                guard let self else { return }
+                _ = self.settingsStore.update { $0.useHFMirror = useMirror }
+                Task {
+                    await self.transcriber.setUseHFMirror(useMirror)
+                }
+            },
             onComplete: { [weak self] in
                 guard let self else { return }
                 self.hud.setMenuBarTitle("🎙")
-                self.hud.showMessage("✓ 权限已就绪，按 \(self.hotkeyEngine.primarySpec) 开始语音输入", autoHideAfter: 2.5)
+                self.hud.showMessage("✓ 已就绪，按 \(self.hotkeyEngine.primarySpec) 开始语音输入", autoHideAfter: 2.5)
             }
         )
     }
@@ -273,6 +329,7 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
         let cfg = settingsStore.current
         return MenuSnapshot(
             modelStatus: modelStatusText,
+            activeModel: cfg.modelPreset,
             hotkeysDisplay: hotkeyEngine.display,
             hotkey1: hotkeyEngine.primarySpec,
             hotkey2: hotkeyEngine.secondarySpec,

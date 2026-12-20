@@ -1,9 +1,39 @@
 import Foundation
 
+public enum ASRModelPreset: String, CaseIterable, Sendable, Equatable, Identifiable {
+    case large17B = "mlx-community/Qwen3-ASR-1.7B-8bit"
+    case small06B = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .large17B: return "Qwen3-ASR 1.7B (高精度)"
+        case .small06B: return "Qwen3-ASR 0.6B (轻量极速)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .large17B: return "1.7B"
+        case .small06B: return "0.6B"
+        }
+    }
+
+    public var sizeHint: String {
+        switch self {
+        case .large17B: return "约 1.8 GB · 8-bit · 推荐 16GB+ 内存"
+        case .small06B: return "约 400 MB · 4-bit · 适合 8GB/16GB 内存"
+        }
+    }
+}
+
 public struct AppSettings: Sendable, Equatable {
     public var hotkey: String
     public var hotkey2: String
     public var language: String
+    public var modelPreset: ASRModelPreset
+    public var useHFMirror: Bool
     public var hudEnabled: Bool
     public var soundEnabled: Bool
     public var restoreClipboard: Bool
@@ -14,6 +44,8 @@ public struct AppSettings: Sendable, Equatable {
         hotkey: String = Self.defaultHotkey,
         hotkey2: String = "",
         language: String = "",
+        modelPreset: ASRModelPreset = .large17B,
+        useHFMirror: Bool = false,
         hudEnabled: Bool = true,
         soundEnabled: Bool = true,
         restoreClipboard: Bool = true
@@ -21,6 +53,8 @@ public struct AppSettings: Sendable, Equatable {
         self.hotkey = hotkey
         self.hotkey2 = hotkey2
         self.language = language
+        self.modelPreset = modelPreset
+        self.useHFMirror = useHFMirror
         self.hudEnabled = hudEnabled
         self.soundEnabled = soundEnabled
         self.restoreClipboard = restoreClipboard
@@ -33,6 +67,8 @@ public final class SettingsStore: @unchecked Sendable {
         static let hotkey = "sayit.hotkey"
         static let hotkey2 = "sayit.hotkey2"
         static let language = "sayit.language"
+        static let modelPreset = "sayit.modelPreset"
+        static let useHFMirror = "sayit.useHFMirror"
         static let hudEnabled = "sayit.hudEnabled"
         static let soundEnabled = "sayit.soundEnabled"
         static let restoreClipboard = "sayit.restoreClipboard"
@@ -47,6 +83,9 @@ public final class SettingsStore: @unchecked Sendable {
         let hotkey = defaults.string(forKey: Key.hotkey)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hotkey2 = defaults.string(forKey: Key.hotkey2)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let language = defaults.string(forKey: Key.language)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawModel = defaults.string(forKey: Key.modelPreset) ?? ""
+        let modelPreset = ASRModelPreset(rawValue: rawModel) ?? .large17B
+        let useHFMirror = defaults.object(forKey: Key.useHFMirror) as? Bool ?? false
         let hudEnabled = defaults.object(forKey: Key.hudEnabled) as? Bool ?? true
         let soundEnabled = defaults.object(forKey: Key.soundEnabled) as? Bool ?? true
         let restoreClipboard = defaults.object(forKey: Key.restoreClipboard) as? Bool ?? true
@@ -55,6 +94,8 @@ public final class SettingsStore: @unchecked Sendable {
             hotkey: (hotkey?.isEmpty == false) ? hotkey! : AppSettings.defaultHotkey,
             hotkey2: hotkey2,
             language: language,
+            modelPreset: modelPreset,
+            useHFMirror: useHFMirror,
             hudEnabled: hudEnabled,
             soundEnabled: soundEnabled,
             restoreClipboard: restoreClipboard
@@ -72,6 +113,8 @@ public final class SettingsStore: @unchecked Sendable {
             defaults.set(cached.hotkey, forKey: Key.hotkey)
             defaults.set(cached.hotkey2, forKey: Key.hotkey2)
             defaults.set(cached.language, forKey: Key.language)
+            defaults.set(cached.modelPreset.rawValue, forKey: Key.modelPreset)
+            defaults.set(cached.useHFMirror, forKey: Key.useHFMirror)
             defaults.set(cached.hudEnabled, forKey: Key.hudEnabled)
             defaults.set(cached.soundEnabled, forKey: Key.soundEnabled)
             defaults.set(cached.restoreClipboard, forKey: Key.restoreClipboard)

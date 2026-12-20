@@ -4,12 +4,12 @@
 
 ## 特性
 - **完全离线 & 零外部依赖**：无需 Python、无需 Docker、无需另起本地 HTTP 服务，安装 `SayIt.app` 即可直接使用。
-- **Apple Silicon MLX GPU 加速**：内置 `mlx-community/Qwen3-ASR-1.7B-8bit`（首次启动自动下载权重；若本机 `~/.cache/huggingface/hub` 已有缓存会自动复用）。
+- **Apple Silicon MLX GPU 加速 & 双模型切换**：内置 `Qwen3-ASR-1.7B-8bit`（约 1.8 GB，高精度）与 `Qwen3-ASR-0.6B-4bit`（约 400 MB，轻量极速），支持在首次引导页和顶部菜单栏一键切换，支持勾选 `hf-mirror.com` 国内镜像加速下载。
 - **原生 macOS 体验**：
   - 顶部菜单栏常驻（不占 Dock），支持一键勾选 **开机自动启动**（`SMAppService`）；
   - 非激活悬浮胶囊 HUD + 7 段实时音量波形 + 系统提示音；
   - `CGEventTap` 全局双快捷键（默认 `left_ctrl+z`），支持菜单栏交互录制，自动吞掉触发键防止前台应用响铃；
-  - 首次启动自带 3 项权限引导页（麦克风 / 辅助功能 / 输入监控），状态实时刷新；
+  - 首次启动自带 **权限 + 模型一站式引导页**（麦克风 / 辅助功能 / 输入监控 / 模型下载进度与重试），全部就绪后即开即用；
   - 智能静音裁剪与长停顿压缩（`AudioProcessing.compactAudioSilence`）；
   - `NSPasteboard` + `Cmd+V` 极速上屏并支持自动恢复剪贴板；
   - 热更新个人词典（`~/Library/Application Support/SayIt/dictionary.json`），支持文本替换规则与识别热词。

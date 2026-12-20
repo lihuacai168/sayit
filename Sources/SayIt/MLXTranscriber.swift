@@ -2,38 +2,88 @@ import Foundation
 import Qwen3ASR
 import SayItCore
 
-/// Actor-isolated in-process MLX GPU transcriber fixed to Qwen3-ASR-1.7B-8bit.
+/// Actor-isolated in-process MLX GPU transcriber supporting Qwen3-ASR 1.7B-8bit and 0.6B-4bit.
 public actor MLXTranscriber: ASRTranscriber {
-    public static let modelId = "mlx-community/Qwen3-ASR-1.7B-8bit"
-    public static let displayName = "Qwen3-ASR 1.7B (MLX)"
-
     public enum LoadState: Sendable, Equatable {
-        case idle
-        case loading(progress: Double, message: String)
-        case ready(loadMs: Int)
-        case failed(String)
+        case idle(preset: ASRModelPreset)
+        case loading(preset: ASRModelPreset, progress: Double, message: String)
+        case ready(preset: ASRModelPreset, loadMs: Int)
+        case failed(preset: ASRModelPreset, reason: String)
+
+        public var isReady: Bool {
+            if case .ready = self { return true }
+            return false
+        }
+
+        public var preset: ASRModelPreset {
+            switch self {
+            case .idle(let p), .loading(let p, _, _), .ready(let p, _), .failed(let p, _):
+                return p
+            }
+        }
     }
 
+    private var activePreset: ASRModelPreset
+    private var useHFMirror: Bool
     private var model: Qwen3ASRModel?
     private var loadingTask: Task<Void, Error>?
-    private var state: LoadState = .idle
+    private var generation: Int = 0
+    private var state: LoadState
     private let onStateChange: (@Sendable (LoadState) -> Void)?
 
-    public init(onStateChange: (@Sendable (LoadState) -> Void)? = nil) {
+    public init(
+        initialPreset: ASRModelPreset = .large17B,
+        useHFMirror: Bool = false,
+        onStateChange: (@Sendable (LoadState) -> Void)? = nil
+    ) {
+        self.activePreset = initialPreset
+        self.useHFMirror = useHFMirror
+        self.state = .idle(preset: initialPreset)
         self.onStateChange = onStateChange
     }
 
     public var currentState: LoadState { state }
+    public var currentPreset: ASRModelPreset { activePreset }
 
     private func setState(_ newState: LoadState) {
         state = newState
         onStateChange?(newState)
     }
 
-    /// Preloads the 1.7B-8bit MLX weights in the background. Safe to call multiple times.
+    /// Preloads the active model weights in the background. Safe to call multiple times.
     public func preload() {
         guard model == nil, loadingTask == nil else { return }
-        _ = startLoadingTask()
+        _ = startLoadingTask(preset: activePreset, useMirror: useHFMirror)
+    }
+
+    /// Switches to a different model preset, unloading the previous model first to free RAM.
+    public func switchModel(to preset: ASRModelPreset, useMirror: Bool) {
+        self.useHFMirror = useMirror
+        if preset == activePreset, model != nil {
+            return
+        }
+        if preset == activePreset, loadingTask != nil {
+            return
+        }
+        loadingTask?.cancel()
+        loadingTask = nil
+        model = nil
+        activePreset = preset
+        _ = startLoadingTask(preset: preset, useMirror: useMirror)
+    }
+
+    /// Retries loading the current preset (e.g. after toggling mirror or fixing network).
+    public func retryLoad(useMirror: Bool) {
+        self.useHFMirror = useMirror
+        loadingTask?.cancel()
+        loadingTask = nil
+        model = nil
+        _ = startLoadingTask(preset: activePreset, useMirror: useMirror)
+    }
+
+    public func setUseHFMirror(_ enabled: Bool) {
+        self.useHFMirror = enabled
+        Self.applyMirrorEnvironment(enabled)
     }
 
     public func transcribe(_ request: TranscribeRequest) async throws -> String {
@@ -55,7 +105,7 @@ public actor MLXTranscriber: ASRTranscriber {
             try await task.value
             if let model { return model }
         }
-        try await startLoadingTask().value
+        try await startLoadingTask(preset: activePreset, useMirror: useHFMirror).value
         guard let model else {
             throw NSError(
                 domain: "SayIt.MLX",
@@ -66,27 +116,33 @@ public actor MLXTranscriber: ASRTranscriber {
         return model
     }
 
-    private func startLoadingTask() -> Task<Void, Error> {
+    private func startLoadingTask(preset: ASRModelPreset, useMirror: Bool) -> Task<Void, Error> {
+        generation += 1
+        let expectedGen = generation
         let stateHandler = onStateChange
-        setState(.loading(progress: 0.0, message: "正在加载 Qwen3-ASR 1.7B..."))
+        Self.applyMirrorEnvironment(useMirror)
+        setState(.loading(preset: preset, progress: 0.0, message: "正在准备 \(preset.displayName)..."))
 
         let task = Task<Void, Error>(priority: .userInitiated) {
             do {
                 let t0 = ProcessInfo.processInfo.systemUptime
-                let localSnapshot = Self.findExistingHuggingFaceSnapshot(modelId: Self.modelId)
+                let localSnapshot = Self.findExistingHuggingFaceSnapshot(modelId: preset.rawValue)
 
                 let loaded = try await Qwen3ASRModel.fromPretrained(
-                    modelId: Self.modelId,
+                    modelId: preset.rawValue,
                     cacheDir: localSnapshot,
                     offlineMode: localSnapshot != nil,
                     progressHandler: { progress, status in
-                        stateHandler?(.loading(progress: progress, message: status))
+                        stateHandler?(.loading(preset: preset, progress: progress, message: status))
                     }
                 )
+                try Task.checkCancellation()
                 let loadMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
-                self.finishLoading(model: loaded, loadMs: loadMs)
+                self.finishLoading(model: loaded, preset: preset, loadMs: loadMs, generation: expectedGen)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
-                self.failLoading(error: error)
+                self.failLoading(preset: preset, error: error, generation: expectedGen)
                 throw error
             }
         }
@@ -95,19 +151,52 @@ public actor MLXTranscriber: ASRTranscriber {
         return task
     }
 
-    private func finishLoading(model: Qwen3ASRModel, loadMs: Int) {
+    private func finishLoading(model: Qwen3ASRModel, preset: ASRModelPreset, loadMs: Int, generation: Int) {
+        guard generation == self.generation else { return }
         self.model = model
         self.loadingTask = nil
-        setState(.ready(loadMs: loadMs))
+        setState(.ready(preset: preset, loadMs: loadMs))
     }
 
-    private func failLoading(error: Error) {
+    private func failLoading(preset: ASRModelPreset, error: Error, generation: Int) {
+        guard generation == self.generation else { return }
         self.loadingTask = nil
-        setState(.failed(error.localizedDescription))
+        setState(.failed(preset: preset, reason: error.localizedDescription))
+    }
+
+    private static func applyMirrorEnvironment(_ enabled: Bool) {
+        if enabled {
+            setenv("HF_ENDPOINT", "https://hf-mirror.com", 1)
+        } else {
+            unsetenv("HF_ENDPOINT")
+        }
+    }
+
+    /// Checks whether the model weights appear to already be cached locally on disk.
+    public static func hasLocalCache(for preset: ASRModelPreset) -> Bool {
+        if findExistingHuggingFaceSnapshot(modelId: preset.rawValue) != nil {
+            return true
+        }
+        let fm = FileManager.default
+        let sanitized = preset.rawValue.replacingOccurrences(of: "/", with: "_")
+        let candidates = [
+            fm.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Caches/huggingface/hub/models--" + preset.rawValue.replacingOccurrences(of: "/", with: "--")),
+            fm.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Caches/qwen3-speech")
+                .appendingPathComponent(sanitized),
+            fm.homeDirectoryForCurrentUser
+                .appendingPathComponent(".cache/qwen3-speech")
+                .appendingPathComponent(sanitized),
+        ]
+        for dir in candidates where fm.fileExists(atPath: dir.appendingPathComponent("config.json").path) {
+            return true
+        }
+        return false
     }
 
     /// Reuses an already-downloaded Python HuggingFace hub snapshot if present so
-    /// existing users don't download 1.7 GB twice.
+    /// existing users don't download weights twice.
     private static func findExistingHuggingFaceSnapshot(modelId: String) -> URL? {
         let fm = FileManager.default
         let sanitized = "models--" + modelId.replacingOccurrences(of: "/", with: "--")

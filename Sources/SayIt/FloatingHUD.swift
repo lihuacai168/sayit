@@ -5,6 +5,7 @@ import SayItCore
 
 struct MenuSnapshot: Sendable {
     let modelStatus: String
+    let activeModel: ASRModelPreset
     let hotkeysDisplay: String
     let hotkey1: String
     let hotkey2: String
@@ -18,6 +19,7 @@ struct MenuSnapshot: Sendable {
 
 struct MenuCallbacks {
     let onToggleRecord: () -> Void
+    let onSelectModel: (ASRModelPreset) -> Void
     let onToggleHUD: () -> Void
     let onToggleSound: () -> Void
     let onToggleRestoreClipboard: () -> Void
@@ -273,6 +275,26 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        let model17B = NSMenuItem(
+            title: "模型: \(ASRModelPreset.large17B.displayName)",
+            action: #selector(handleSelectModel17B),
+            keyEquivalent: ""
+        )
+        model17B.state = snap.activeModel == .large17B ? .on : .off
+        model17B.target = self
+        menu.addItem(model17B)
+
+        let model06B = NSMenuItem(
+            title: "模型: \(ASRModelPreset.small06B.displayName)",
+            action: #selector(handleSelectModel06B),
+            keyEquivalent: ""
+        )
+        model06B.state = snap.activeModel == .small06B ? .on : .off
+        model06B.target = self
+        menu.addItem(model06B)
+
+        menu.addItem(.separator())
+
         let hkHeader = NSMenuItem(title: "快捷键: \(snap.hotkeysDisplay)", action: nil, keyEquivalent: "")
         hkHeader.isEnabled = false
         menu.addItem(hkHeader)
@@ -318,7 +340,7 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
         reloadDict.target = self
         menu.addItem(reloadDict)
 
-        let permItem = NSMenuItem(title: "检查系统权限...", action: #selector(handleOpenPermissions), keyEquivalent: "")
+        let permItem = NSMenuItem(title: "权限与模型设置...", action: #selector(handleOpenPermissions), keyEquivalent: "")
         permItem.target = self
         menu.addItem(permItem)
 
@@ -330,6 +352,8 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
     }
 
     @objc private func handleToggleRecord() { callbacks?.onToggleRecord() }
+    @objc private func handleSelectModel17B() { callbacks?.onSelectModel(.large17B) }
+    @objc private func handleSelectModel06B() { callbacks?.onSelectModel(.small06B) }
     @objc private func handleToggleHUD() { callbacks?.onToggleHUD() }
     @objc private func handleToggleSound() { callbacks?.onToggleSound() }
     @objc private func handleToggleRestoreClipboard() { callbacks?.onToggleRestoreClipboard() }
