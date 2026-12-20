@@ -26,7 +26,8 @@
 ### 方式 1：Homebrew（推荐）
 ```bash
 brew tap lihuacai168/sayit https://github.com/lihuacai168/sayit
-brew install --cask sayit
+brew trust lihuacai168/sayit
+brew install --cask lihuacai168/sayit/sayit
 ```
 更新：
 ```bash

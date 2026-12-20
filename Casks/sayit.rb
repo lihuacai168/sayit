@@ -10,7 +10,7 @@ cask "sayit" do
   homepage "https://github.com/lihuacai168/sayit"
 
   depends_on arch: :arm64
-  depends_on macos: ">= :sequoia"
+  depends_on macos: :sequoia
 
   app "SayIt.app"
 
