@@ -2,6 +2,10 @@
 
 **Say → Type.** 纯 Swift 原生 macOS 离线语音输入工具：零 Python 依赖、无需外部服务端，单个 `.app` 内置 **Apple Silicon MLX GPU (`Qwen3-ASR-1.7B-8bit`)** 毫秒级本地转写，配合原生菜单栏、实时波形悬浮胶囊与全局双快捷键，说完即自动粘贴上屏。
 
+<p align="center">
+  <img src="docs/screenshot-menubar.png" alt="SayIt 菜单栏界面" width="320" />
+</p>
+
 ## 特性
 - **完全离线 & 零外部依赖**：无需 Python、无需 Docker、无需另起本地 HTTP 服务，安装 `SayIt.app` 即可直接使用。
 - **Apple Silicon MLX GPU 加速 & 双模型切换**：内置 `Qwen3-ASR-1.7B-8bit`（约 1.8 GB，高精度）与 `Qwen3-ASR-0.6B-4bit`（约 400 MB，轻量极速），支持在首次引导页和顶部菜单栏一键切换，支持勾选 `hf-mirror.com` 国内镜像加速下载。
@@ -22,6 +26,21 @@
 ---
 
 ## 安装
+
+### 方式 0：让 AI Agent 帮你一键安装（推荐）
+直接把下面这段提示词复制发给你的 AI 编程助手（如 Claude Code、Cursor、Codex、Antigravity 等）：
+
+```text
+请帮我安装并启动开源 macOS 离线语音输入工具 SayIt（https://github.com/lihuacai168/sayit）：
+1. 先确认本机是 Apple Silicon (arm64) 且 macOS >= 15.0。
+2. 如果已安装 Homebrew，请执行：
+   brew tap lihuacai168/sayit https://github.com/lihuacai168/sayit
+   brew trust lihuacai168/sayit
+   brew install --cask lihuacai168/sayit/sayit
+   如果未安装 Homebrew，请改用一键脚本安装：
+   curl -fsSL https://raw.githubusercontent.com/lihuacai168/sayit/main/scripts/install.sh | sh
+3. 安装完成后执行 open /Applications/SayIt.app 启动应用，并提醒我在弹出的引导页中完成「麦克风 / 辅助功能 / 输入监控」3 项授权与离线模型下载（16GB+ 内存选 1.7B，8GB 内存可选 0.6B；国内网络可勾选 hf-mirror.com 镜像加速）。
+```
 
 ### 方式 1：Homebrew（推荐）
 ```bash
