@@ -1,0 +1,287 @@
+import AppKit
+import AVFoundation
+import Foundation
+import SayItCore
+import ServiceManagement
+
+@main
+struct SayItMain {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = SayItAppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}
+
+@MainActor
+final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
+    private var settingsStore: SettingsStore!
+    private var dictionary: UserDictionary!
+    private var hotkeyEngine: HotkeyEngine!
+    private var hotkeyBridge: CGEventHotkeyBridge!
+    private var transcriber: MLXTranscriber!
+    private var session: DictationSession!
+    private var hud: FloatingHUD!
+    private var soundPlayer: SystemSoundPlayer!
+    private let onboarding = OnboardingWindowController()
+
+    private var modelStatusText: String = "Qwen3-ASR 1.7B · 加载中..."
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("SayIt", isDirectory: true)
+        let dictURL = appSupport.appendingPathComponent("dictionary.json")
+        UserDictionary.ensureDefaultFile(at: dictURL)
+
+        settingsStore = SettingsStore()
+        let cfg = settingsStore.current
+        dictionary = UserDictionary(url: dictURL) { msg in
+            fputs("\(msg)\n", stderr)
+        }
+        soundPlayer = SystemSoundPlayer(settingsStore: settingsStore)
+        hud = FloatingHUD(hudVisible: cfg.hudEnabled)
+
+        do {
+            hotkeyEngine = try HotkeyEngine(primary: cfg.hotkey, secondary: cfg.hotkey2)
+        } catch {
+            hotkeyEngine = try! HotkeyEngine(primary: AppSettings.defaultHotkey)
+        }
+
+        transcriber = MLXTranscriber { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.handleModelState(state)
+            }
+        }
+
+        session = DictationSession(
+            settingsStore: settingsStore,
+            dictionary: dictionary,
+            recorder: AVAudioRecorderAdapter(),
+            transcriber: transcriber,
+            inserter: MacOSPasteInserter(),
+            feedback: self
+        )
+
+        hud.setupStatusBar(
+            callbacks: MenuCallbacks(
+                onToggleRecord: { [weak self] in self?.handleToggleRecordRequest() },
+                onToggleHUD: { [weak self] in self?.toggleHUD() },
+                onToggleSound: { [weak self] in self?.toggleSound() },
+                onToggleRestoreClipboard: { [weak self] in self?.toggleRestoreClipboard() },
+                onToggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
+                onRecordHotkey: { [weak self] slot in self?.beginHotkeyCapture(slot: slot) },
+                onEditDict: { [weak self] in self?.editDictionary() },
+                onReloadDict: { [weak self] in self?.reloadDictionary() },
+                onOpenPermissions: { [weak self] in self?.showOnboarding() },
+                onQuit: { [weak self] in self?.quitApp() },
+                getSnapshot: { [weak self] in self?.makeSnapshot() ?? MenuSnapshot(
+                    modelStatus: "", hotkeysDisplay: "", hotkey1: "", hotkey2: "",
+                    hudVisible: true, soundEnabled: true, restoreClipboard: true,
+                    launchAtLogin: false, sessionActive: false, dictCount: 0
+                ) }
+            ),
+            getAudioLevel: { [weak self] in self?.session.audioLevel ?? 0 }
+        )
+
+        hotkeyBridge = CGEventHotkeyBridge(engine: hotkeyEngine) { [weak self] action in
+            Task { @MainActor [weak self] in
+                self?.handleHotkeyAction(action)
+            }
+        }
+
+        // Start loading Qwen3-ASR-1.7B-8bit immediately in background
+        Task {
+            await transcriber.preload()
+        }
+
+        // Gate normal startup behind all 3 required macOS permissions
+        if PermissionsManager.currentSnapshot().allGranted, hotkeyBridge.start() {
+            // Ready immediately
+        } else {
+            hud.setMenuBarTitle("⚠️")
+            showOnboarding()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        hotkeyBridge?.stop()
+        session?.close()
+    }
+
+    // MARK: - FeedbackSink
+
+    nonisolated func onSessionEvent(_ event: SessionEvent) {
+        Task { @MainActor [weak self] in
+            self?.handleSessionEvent(event)
+        }
+    }
+
+    private func handleSessionEvent(_ event: SessionEvent) {
+        switch event {
+        case .recordingStarted:
+            soundPlayer.playStart()
+            hud.startRecordingIndicator()
+        case .recordingStopped:
+            hud.stopRecordingIndicator()
+            soundPlayer.playStop()
+        case .recordingTooShort(let dur):
+            hud.setMenuBarTitle("🎙")
+            hud.showMessage(String(format: "录音太短 (%.2fs)", dur), autoHideAfter: 1.5)
+        case .transcribingStarted:
+            hud.setMenuBarTitle("⏳")
+            hud.showMessage("识别中...")
+        case .emptyResult(_, _, let peak, _):
+            hud.setMenuBarTitle("🎙")
+            soundPlayer.playError()
+            let hint = peak < 0.01 ? "未检测到声音" : "未识别到内容"
+            hud.showMessage(hint, autoHideAfter: 2.0)
+        case .transcribed(let text, _, _, let elapsed):
+            hud.setMenuBarTitle("🎙")
+            soundPlayer.playDone()
+            let preview = text.count > 16 ? String(text.prefix(16)) + "…" : text
+            hud.showMessage(String(format: "✓ %@ (%.2fs)", preview, elapsed), autoHideAfter: 1.8)
+        case .failed(let reason):
+            hud.stopRecordingIndicator()
+            hud.setMenuBarTitle("🎙")
+            soundPlayer.playError()
+            hud.showMessage("❌ \(reason)", autoHideAfter: 3.0)
+        }
+    }
+
+    private func handleModelState(_ state: MLXTranscriber.LoadState) {
+        switch state {
+        case .idle:
+            modelStatusText = "Qwen3-ASR 1.7B · 未加载"
+        case .loading(let progress, let message):
+            let pct = Int(progress * 100)
+            modelStatusText = "Qwen3-ASR 1.7B · 加载 \(pct)%"
+            hud.setMenuBarTitle("⬇️")
+            hud.showMessage("\(message) (\(pct)%)")
+        case .ready(let loadMs):
+            modelStatusText = "Qwen3-ASR 1.7B · 就绪 (\(loadMs)ms)"
+            hud.setMenuBarTitle("🎙")
+            hud.showMessage("✓ Qwen3-ASR 1.7B 已就绪", autoHideAfter: 2.0)
+        case .failed(let reason):
+            modelStatusText = "Qwen3-ASR 1.7B · 加载失败"
+            hud.setMenuBarTitle("⚠️")
+            hud.showMessage("❌ 模型加载失败: \(reason)", autoHideAfter: 4.0)
+        }
+    }
+
+    private func handleHotkeyAction(_ action: HotkeyAction) {
+        switch action {
+        case .triggered:
+            session.toggle()
+        case .captureStarted(let slot):
+            let label = slot == 2 ? "副快捷键" : "主快捷键"
+            hud.showMessage("请按下新的\(label) (ESC 取消)")
+        case .captureCompleted(let slot, let spec):
+            settingsStore.update { cfg in
+                if slot == 2 { cfg.hotkey2 = spec } else { cfg.hotkey = spec }
+            }
+            hud.showMessage("✓ 快捷键已更新: \(spec)", autoHideAfter: 2.0)
+        case .captureCancelled:
+            hud.showMessage("已取消快捷键录制", autoHideAfter: 1.5)
+        case .captureRequiresModifier:
+            hud.showMessage("请配合修饰键 (如 Ctrl/Opt/Cmd)", autoHideAfter: 2.0)
+        case .captureInvalid(_, let reason):
+            hud.showMessage("❌ \(reason)", autoHideAfter: 2.5)
+        }
+    }
+
+    // MARK: - Menu Actions
+
+    private func toggleHUD() {
+        let updated = settingsStore.update { $0.hudEnabled.toggle() }
+        hud.setHUDVisible(updated.hudEnabled)
+    }
+
+    private func toggleSound() {
+        _ = settingsStore.update { $0.soundEnabled.toggle() }
+    }
+
+    private func toggleRestoreClipboard() {
+        _ = settingsStore.update { $0.restoreClipboard.toggle() }
+    }
+
+    private func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+                hud.showMessage("已关闭开机自动启动", autoHideAfter: 1.8)
+            } else {
+                try service.register()
+                hud.showMessage("✓ 已开启开机自动启动", autoHideAfter: 1.8)
+            }
+        } catch {
+            hud.showMessage("❌ 设置开机自启失败: \(error.localizedDescription)", autoHideAfter: 3.0)
+        }
+    }
+
+    private func handleToggleRecordRequest() {
+        guard ensureReadyForInput() else { return }
+        session.toggle()
+    }
+
+    private func beginHotkeyCapture(slot: Int) {
+        guard ensureReadyForInput() else { return }
+        let action = hotkeyEngine.beginCapture(slot: slot)
+        handleHotkeyAction(action)
+    }
+
+    private func ensureReadyForInput() -> Bool {
+        if PermissionsManager.currentSnapshot().allGranted, hotkeyBridge.start() {
+            return true
+        }
+        showOnboarding()
+        return false
+    }
+
+    private func showOnboarding() {
+        onboarding.show(
+            onActivate: { [weak self] in
+                guard let self else { return false }
+                return self.hotkeyBridge.start()
+            },
+            onComplete: { [weak self] in
+                guard let self else { return }
+                self.hud.setMenuBarTitle("🎙")
+                self.hud.showMessage("✓ 权限已就绪，按 \(self.hotkeyEngine.primarySpec) 开始语音输入", autoHideAfter: 2.5)
+            }
+        )
+    }
+
+    private func editDictionary() {
+        NSWorkspace.shared.open(dictionary.url)
+    }
+
+    private func reloadDictionary() {
+        _ = dictionary.reload(force: true)
+        hud.showMessage("✓ 词典已重载 (\(dictionary.count()) 条)", autoHideAfter: 1.8)
+    }
+
+    private func quitApp() {
+        hotkeyBridge?.stop()
+        session?.close()
+        NSApplication.shared.terminate(nil)
+    }
+
+    private func makeSnapshot() -> MenuSnapshot {
+        let cfg = settingsStore.current
+        return MenuSnapshot(
+            modelStatus: modelStatusText,
+            hotkeysDisplay: hotkeyEngine.display,
+            hotkey1: hotkeyEngine.primarySpec,
+            hotkey2: hotkeyEngine.secondarySpec,
+            hudVisible: cfg.hudEnabled,
+            soundEnabled: cfg.soundEnabled,
+            restoreClipboard: cfg.restoreClipboard,
+            launchAtLogin: SMAppService.mainApp.status == .enabled,
+            sessionActive: session.isActive,
+            dictCount: dictionary.count()
+        )
+    }
+}

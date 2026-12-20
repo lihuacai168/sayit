@@ -1,0 +1,26 @@
+# SwiftPM & Xcode build outputs
+.build/
+.build-xcode/
+.swiftpm/
+DerivedData/
+dist/
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+
+# macOS & editor noise
+.DS_Store
+*.swp
+*~
+.vscode/
+
+# Secrets, certificates, local logs & user dictionaries
+*.p12
+*.pem
+*.key
+*.mobileprovision
+*.env
+.env.*
+logs/
+*.log
+dictionary.json
