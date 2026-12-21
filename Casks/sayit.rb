@@ -1,8 +1,8 @@
 cask "sayit" do
   arch arm: "arm64"
 
-  version "0.1.4"
-  sha256 "04fb081e83173883a26c8bd11cc899ab25e6acf6d30fccb7055eb16f851a7edf"
+  version "0.1.6"
+  sha256 "8ac3a6ce30ea5c155d783610f3383f5e6b8d512295c378c257a53c2a5e1b44b7"
 
   url "https://github.com/lihuacai168/sayit/releases/download/v#{version}/SayIt-v#{version}-#{arch}.zip"
   name "SayIt"
