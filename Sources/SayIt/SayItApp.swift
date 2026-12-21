@@ -83,7 +83,8 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
 
         refiner = MLXTextRefiner(
             initialPreset: cfg.refinerPreset,
-            useHFMirror: cfg.useHFMirror
+            useHFMirror: cfg.useHFMirror,
+            initialHotwords: dictionary.hotwordsList(limit: TextRefinerPrompt.maxHotwords)
         ) { [weak self] state in
             Task { @MainActor [weak self] in
                 self?.handleRefinerState(state)
@@ -140,9 +141,10 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
         let hasCache = MLXTranscriber.hasLocalCache(for: cfg.modelPreset)
 
         // Start loading the selected model(s) immediately in background
+        let initialHotwords = dictionary.hotwordsList(limit: TextRefinerPrompt.maxHotwords)
         Task {
             await transcriber.preload()
-            await refiner.preload()
+            await refiner.preload(hotwords: initialHotwords)
         }
 
         // Show onboarding if permissions are missing OR model isn't cached yet
@@ -290,15 +292,17 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
             lastRawTranscript = nil
             hud.showMessage("已关闭文本精修，已释放内存", autoHideAfter: 1.8)
         }
+        let hotwords = dictionary.hotwordsList(limit: TextRefinerPrompt.maxHotwords)
         Task {
-            await refiner.switchPreset(to: preset, useMirror: updated.useHFMirror)
+            await refiner.switchPreset(to: preset, useMirror: updated.useHFMirror, hotwords: hotwords)
         }
     }
 
     private func retryRefiner() {
         let useMirror = settingsStore.current.useHFMirror
+        let hotwords = dictionary.hotwordsList(limit: TextRefinerPrompt.maxHotwords)
         Task {
-            await refiner.retryLoad(useMirror: useMirror)
+            await refiner.retryLoad(useMirror: useMirror, hotwords: hotwords)
         }
     }
 
@@ -398,8 +402,9 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
                 if !preset.isEnabled {
                     self.lastRawTranscript = nil
                 }
+                let hotwords = self.dictionary.hotwordsList(limit: TextRefinerPrompt.maxHotwords)
                 Task {
-                    await self.refiner.switchPreset(to: preset, useMirror: useMirror)
+                    await self.refiner.switchPreset(to: preset, useMirror: useMirror, hotwords: hotwords)
                 }
             },
             onRetryDownload: { [weak self] useMirror in
@@ -412,8 +417,9 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
             onRetryRefiner: { [weak self] useMirror in
                 guard let self else { return }
                 _ = self.settingsStore.update { $0.useHFMirror = useMirror }
+                let hotwords = self.dictionary.hotwordsList(limit: TextRefinerPrompt.maxHotwords)
                 Task {
-                    await self.refiner.retryLoad(useMirror: useMirror)
+                    await self.refiner.retryLoad(useMirror: useMirror, hotwords: hotwords)
                 }
             },
             onToggleMirror: { [weak self] useMirror in
@@ -438,6 +444,10 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
 
     private func reloadDictionary() {
         _ = dictionary.reload(force: true)
+        let hotwords = dictionary.hotwordsList(limit: TextRefinerPrompt.maxHotwords)
+        Task {
+            await refiner.warmPrefixCache(hotwords: hotwords)
+        }
         hud.showMessage("✓ 热词已重载 (\(dictionary.count()) 个)", autoHideAfter: 1.8)
     }
 

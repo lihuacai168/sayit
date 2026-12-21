@@ -61,14 +61,40 @@ enum RefinerBenchmark {
             rawTranscript: "今天主要三件事第一呢把登录接口的超时改到五秒第二就是修一下暗黑模式的配色第三啊把发版脚本测一遍",
             hotwords: []
         ),
+        CaseItem(
+            id: "model_size_arabic",
+            label: "中文数字+英文单位转阿拉伯",
+            rawTranscript: "我觉得这个四B的模型效果不错比零点六B和一点七B强很多",
+            hotwords: ["Qwen3"]
+        ),
+        CaseItem(
+            id: "arabic_preserve",
+            label: "保留原有阿拉伯数字+英文",
+            rawTranscript: "嗯现在很容易就应该是4B是一个纯阿拉伯数字加英文的然后16GB内存也能跑",
+            hotwords: []
+        ),
+        CaseItem(
+            id: "units_versions",
+            label: "版本号+小数单位混合",
+            rawTranscript: "我用Python三点十二在macOS十五上测了一下四bit量化占二点三GB内存响应大概三百ms",
+            hotwords: ["Python", "macOS"]
+        ),
+        CaseItem(
+            id: "idiom_guard",
+            label: "成语约数与固定词组保汉字",
+            rawTranscript: "嗯这个方案大概两三个小时能搞定多占一点内存万一API超时我们就统一用第一版",
+            hotwords: ["API"]
+        ),
     ]
 
     static func run() async {
         let useMirror = ProcessInfo.processInfo.environment["SAYIT_HF_MIRROR"] == "1"
-        let presets = RefinerModelPreset.activePresets
+        let abMode = CommandLine.arguments.contains("--ab")
+        let only4B = CommandLine.arguments.contains("--4b")
+        let presets: [RefinerModelPreset] = only4B ? [.large4B] : RefinerModelPreset.activePresets
         print("=== SayIt Text Refiner Benchmark ===")
         print("Presets: \(presets.map(\.rawValue).joined(separator: ", "))")
-        print("Cases: \(cases.count), HF Mirror: \(useMirror)\n")
+        print("Cases: \(cases.count), HF Mirror: \(useMirror), AB Mode: \(abMode)\n")
         fflush(stdout)
 
         let refiner = MLXTextRefiner(initialPreset: .off, useHFMirror: useMirror)
@@ -78,7 +104,9 @@ enum RefinerBenchmark {
             print("MODEL: \(preset.displayName) [\(preset.rawValue)]")
             fflush(stdout)
 
-            await refiner.switchPreset(to: preset, useMirror: useMirror)
+            // Realistic steady-state hotwords (shared across all dictation sessions in production)
+            let sharedHotwords = ["Claude", "Gemini", "Swift", "MLX", "SayIt", "Python", "macOS"]
+            await refiner.switchPreset(to: preset, useMirror: useMirror, hotwords: sharedHotwords)
 
             var loadMs = 0
             var loadError: String?
@@ -117,59 +145,108 @@ enum RefinerBenchmark {
             }
 
             let activeMB = Double(Memory.activeMemory) / (1024.0 * 1024.0)
-            print(String(format: "  Loaded in %d ms | MLX active memory: %.1f MB", loadMs, activeMB))
+            print(String(format: "  Loaded (+prewarmed) in %d ms | MLX active memory: %.1f MB", loadMs, activeMB))
             fflush(stdout)
 
-            // Warmup call (absorbs first-run Metal shader compilation)
-            let w0 = ProcessInfo.processInfo.systemUptime
-            _ = await TextRefinerGuardrail.runWithFallback(
-                rawTranscript: "嗯你好",
-                language: "zh",
-                hotwords: [],
-                refiner: refiner,
-                timeoutSecs: 10.0
-            )
-            let warmupMs = (ProcessInfo.processInfo.systemUptime - w0) * 1000.0
-            print(String(format: "  Warmup: %.0f ms", warmupMs))
-            fflush(stdout)
+            let modes: [(name: String, prefixCache: Bool, asyncPipelining: Bool)] = abMode
+                ? [
+                    ("Baseline (no prefix cache, sync)", false, false),
+                    ("Prefix KV Cache (sync decode)", true, false),
+                    ("Prefix KV Cache + Pipelined Decode", true, true),
+                ]
+                : [("Prefix KV Cache + Pipelined Decode", true, true)]
 
-            var latenciesMs: [Double] = []
-            var refinedCount = 0
+            var baselineOutputs: [String: String] = [:]
 
-            for item in cases {
-                let t0 = ProcessInfo.processInfo.systemUptime
-                let outcome = await TextRefinerGuardrail.runWithFallback(
-                    rawTranscript: item.rawTranscript,
-                    language: nil,
-                    hotwords: item.hotwords,
+            for mode in modes {
+                await refiner.setOptimizationOptions(
+                    prefixCache: mode.prefixCache,
+                    asyncPipelining: mode.asyncPipelining
+                )
+                if mode.prefixCache {
+                    await refiner.warmPrefixCache(hotwords: sharedHotwords)
+                }
+
+                // Warmup call (absorbs any remaining Metal shader compilation)
+                let w0 = ProcessInfo.processInfo.systemUptime
+                _ = await TextRefinerGuardrail.runWithFallback(
+                    rawTranscript: "嗯你好",
+                    language: "zh",
+                    hotwords: sharedHotwords,
                     refiner: refiner,
                     timeoutSecs: 10.0
                 )
-                let elapsedMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
-                latenciesMs.append(elapsedMs)
-                if outcome.wasRefined { refinedCount += 1 }
+                let warmupMs = (ProcessInfo.processInfo.systemUptime - w0) * 1000.0
+                print(String(format: "\n  --- %@ (warmup %.0f ms) ---", mode.name, warmupMs))
+                fflush(stdout)
 
-                let status = outcome.wasRefined
-                    ? "REFINED"
-                    : "FALLBACK(\(outcome.fallbackReason ?? "unknown"))"
-                print(String(format: "  [%@] %@ | %.0f ms | %@", item.id, item.label, elapsedMs, status))
-                print("    IN : \(item.rawTranscript)")
-                print("    OUT: \(outcome.text)")
+                var latenciesMs: [Double] = []
+                var refinedCount = 0
+                var matchBaselineCount = 0
+
+                for item in cases {
+                    // Use steady-state sharedHotwords (matching production UserDictionary behavior)
+                    let hw = sharedHotwords
+                    let t0 = ProcessInfo.processInfo.systemUptime
+                    let outcome = await TextRefinerGuardrail.runWithFallback(
+                        rawTranscript: item.rawTranscript,
+                        language: nil,
+                        hotwords: hw,
+                        refiner: refiner,
+                        timeoutSecs: 10.0
+                    )
+                    let elapsedMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+                    latenciesMs.append(elapsedMs)
+                    if outcome.wasRefined { refinedCount += 1 }
+
+                    if !mode.prefixCache && !mode.asyncPipelining {
+                        baselineOutputs[item.id] = outcome.text
+                    } else if let baseOut = baselineOutputs[item.id], baseOut == outcome.text {
+                        matchBaselineCount += 1
+                    }
+
+                    let m = await refiner.lastMetrics
+                    let detail: String
+                    if let m {
+                        let tokPerSec = m.decodeMs > 0
+                            ? Double(max(0, m.generatedTokens - 1)) / (m.decodeMs / 1000.0)
+                            : 0
+                        detail = String(
+                            format: "hit=%@ pfx=%d sfx=%d gen=%d | tok=%.1f pre=%.0f dec=%.0f (%.0f tok/s)",
+                            m.usedPrefixCache ? "Y" : "N",
+                            m.prefixTokens, m.suffixTokens, m.generatedTokens,
+                            m.tokenizeMs, m.prefillMs, m.decodeMs, tokPerSec
+                        )
+                    } else {
+                        detail = ""
+                    }
+
+                    let status = outcome.wasRefined
+                        ? "REFINED"
+                        : "FALLBACK(\(outcome.fallbackReason ?? "unknown"))"
+                    print(String(format: "  [%@] %@ | %.0f ms | %@ | %@", item.id, item.label, elapsedMs, status, detail))
+                    print("    IN : \(item.rawTranscript)")
+                    print("    OUT: \(outcome.text)")
+                    fflush(stdout)
+                }
+
+                let sorted = latenciesMs.sorted()
+                let avg = latenciesMs.reduce(0, +) / Double(max(1, latenciesMs.count))
+                let p50 = sorted[sorted.count / 2]
+                let maxMs = sorted.last ?? 0
+                let postActiveMB = Double(Memory.activeMemory) / (1024.0 * 1024.0)
+                let postCacheMB = Double(Memory.cacheMemory) / (1024.0 * 1024.0)
+
+                var summary = String(
+                    format: "  SUMMARY [%@ | %@]: refined=%d/%d | avg=%.0f ms | p50=%.0f ms | max=%.0f ms | active=%.0f MB | cache=%.0f MB",
+                    preset.shortName, mode.name, refinedCount, cases.count, avg, p50, maxMs, postActiveMB, postCacheMB
+                )
+                if !baselineOutputs.isEmpty && (mode.prefixCache || mode.asyncPipelining) {
+                    summary += " | exact_match=\(matchBaselineCount)/\(cases.count)"
+                }
+                print(summary + "\n")
                 fflush(stdout)
             }
-
-            let sorted = latenciesMs.sorted()
-            let avg = latenciesMs.reduce(0, +) / Double(max(1, latenciesMs.count))
-            let p50 = sorted[sorted.count / 2]
-            let maxMs = sorted.last ?? 0
-            let postActiveMB = Double(Memory.activeMemory) / (1024.0 * 1024.0)
-            let postCacheMB = Double(Memory.cacheMemory) / (1024.0 * 1024.0)
-
-            print(String(
-                format: "  SUMMARY [%@]: refined=%d/%d | avg=%.0f ms | p50=%.0f ms | max=%.0f ms | active=%.0f MB | cache=%.0f MB\n",
-                preset.shortName, refinedCount, cases.count, avg, p50, maxMs, postActiveMB, postCacheMB
-            ))
-            fflush(stdout)
 
             // Unload before loading next preset so memory measurements stay isolated
             await refiner.switchPreset(to: .off, useMirror: useMirror)

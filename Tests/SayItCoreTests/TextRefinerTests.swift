@@ -47,9 +47,57 @@ final class TextRefinerTests: XCTestCase {
         XCTAssertTrue(sys.contains("Term1"))
         XCTAssertTrue(sys.contains("Term100"))
         XCTAssertFalse(sys.contains("Term101"))
+        XCTAssertTrue(sys.contains("4B"))
+        XCTAssertTrue(sys.contains("阿拉伯数字"))
 
         let user = TextRefinerPrompt.userPrompt(rawTranscript: "嗯测试一下")
         XCTAssertEqual(user, "<transcript>\n嗯测试一下\n</transcript>")
+    }
+
+    func testNormalizeNumericUnitsConvertsChineseNumeralsWithTechUnits() {
+        XCTAssertEqual(
+            TextRefinerGuardrail.normalizeNumericUnits("这个四B的模型效果不错，比零点六B和一点七B强很多。"),
+            "这个4B的模型效果不错，比0.6B和1.7B强很多。"
+        )
+        XCTAssertEqual(
+            TextRefinerGuardrail.normalizeNumericUnits("四 B 是一个纯阿拉伯数字加英文的。"),
+            "4B 是一个纯阿拉伯数字加英文的。"
+        )
+        XCTAssertEqual(
+            TextRefinerGuardrail.normalizeNumericUnits("十六GB内存，四-bit量化占二点三GB，大概四百MB，响应三百ms。"),
+            "16GB内存，4-bit量化占2.3GB，大概400MB，响应300ms。"
+        )
+        XCTAssertEqual(
+            TextRefinerGuardrail.normalizeNumericUnits("四K分辨率，一百二十Hz刷新率，两T硬盘，五G网络，一点五x倍速。"),
+            "4K分辨率，120Hz刷新率，2T硬盘，5G网络，1.5x倍速。"
+        )
+        XCTAssertEqual(
+            TextRefinerGuardrail.normalizeNumericUnits("四零五B、七十二B、五百十二MB、二五六GB、一千零二十四KB、一百二FPS"),
+            "405B、72B、512MB、256GB、1024KB、120FPS"
+        )
+        XCTAssertEqual(
+            TextRefinerGuardrail.normalizeNumericUnits("Qwen3四B模型"),
+            "Qwen3 4B模型"
+        )
+        // Applied automatically during sanitize()
+        XCTAssertEqual(
+            TextRefinerGuardrail.sanitize("<think>ok</think>我觉得四B够用了。"),
+            "我觉得4B够用了。"
+        )
+    }
+
+    func testNormalizeNumericUnitsPreservesIdiomsApproximationsAndCompoundWords() {
+        let unchanged = [
+            "多占一点内存，大概两三个核心功能。",
+            "还有一点Bug需要修。",
+            "唯一B站视频、统一B端接口、万一B方案失败。",
+            "周一B组开会，高三B班，第一B方案。",
+            "内存大概两三GB，或者三四B，几十GB，几百MB，上百GB，一两百MB，两三百MB。",
+            "写一个API，三心二意，十全十美。",
+        ]
+        for sample in unchanged {
+            XCTAssertEqual(TextRefinerGuardrail.normalizeNumericUnits(sample), sample)
+        }
     }
 
     func testRunWithFallbackHandlesSuccessErrorTimeoutAndGuardrail() async {
