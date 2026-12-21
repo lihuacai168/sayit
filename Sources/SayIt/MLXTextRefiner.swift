@@ -73,6 +73,7 @@ public actor MLXTextRefiner: TextRefiner {
         let prefixTokens: [Int]
         let assistantHeaderTokens: [Int]
         let fastMode: FastTokenizeMode
+        let isTrimmable: Bool
         let cache: [KVCache]
 
         init(
@@ -80,18 +81,25 @@ public actor MLXTextRefiner: TextRefiner {
             prefixTokens: [Int],
             assistantHeaderTokens: [Int],
             fastMode: FastTokenizeMode,
+            isTrimmable: Bool,
             cache: [KVCache]
         ) {
             self.systemPrompt = systemPrompt
             self.prefixTokens = prefixTokens
             self.assistantHeaderTokens = assistantHeaderTokens
             self.fastMode = fastMode
+            self.isTrimmable = isTrimmable
             self.cache = cache
         }
 
         var isIntact: Bool {
             guard !prefixTokens.isEmpty else { return false }
-            return cache.allSatisfy { $0.offset == prefixTokens.count }
+            if isTrimmable {
+                return cache.allSatisfy { $0.offset == prefixTokens.count }
+            }
+            // Hybrid caches (e.g. Qwen3.5 MambaCache + KVCacheSimple) are kept immutable
+            // and cloned via `.copy()` per call; verify all trimmable layers stay at prefix length.
+            return cache.allSatisfy { !$0.isTrimmable || $0.offset == prefixTokens.count }
         }
     }
 
@@ -105,6 +113,7 @@ public actor MLXTextRefiner: TextRefiner {
     private var defaultHotwords: [String]
     private var container: ModelContainer?
     private var loadedPreset: RefinerModelPreset?
+    private var adHocModelId: String?
     private var prefixCache: PrefixCacheEntry?
     private var loadingTask: Task<Void, Error>?
     private var state: LoadState
@@ -169,7 +178,7 @@ public actor MLXTextRefiner: TextRefiner {
     public func warmPrefixCache(hotwords: [String]) async {
         let clamped = Array(hotwords.prefix(TextRefinerPrompt.maxHotwords))
         self.defaultHotwords = clamped
-        guard enablePrefixCache, let container, loadedPreset == activePreset else { return }
+        guard enablePrefixCache, let container, (loadedPreset == activePreset || adHocModelId != nil) else { return }
         let systemPrompt = TextRefinerPrompt.systemPrompt(hotwords: clamped)
         if let existing = prefixCache, existing.systemPrompt == systemPrompt, existing.isIntact {
             return
@@ -179,10 +188,65 @@ public actor MLXTextRefiner: TextRefiner {
             systemPrompt: systemPrompt,
             warmDecodeShader: false
         ) {
-            if loadedPreset == activePreset {
+            if loadedPreset == activePreset || adHocModelId != nil {
                 self.prefixCache = entry
             }
         }
+    }
+
+    /// Loads an arbitrary HuggingFace MLX model ID for CLI benchmarking without altering presets.
+    public func loadAdHocModel(
+        id: String,
+        useMirror: Bool,
+        hotwords: [String] = [],
+        onProgress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> Int {
+        loadingTask?.cancel()
+        loadingTask = nil
+        unloadModel()
+
+        let clampedHotwords = Array(hotwords.prefix(TextRefinerPrompt.maxHotwords))
+        self.defaultHotwords = clampedHotwords
+
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let downloader = RefinerHubDownloader(useHFMirror: useMirror)
+        let tokenizerLoader = RefinerTokenizerLoader()
+        let configuration = LLMModelFactory.shared.configuration(id: id)
+
+        let loaded = try await LLMModelFactory.shared.loadContainer(
+            from: downloader,
+            using: tokenizerLoader,
+            configuration: configuration
+        ) { progress in
+            let frac = max(0.0, min(0.92, progress.fractionCompleted * 0.92))
+            let msg = frac > 0.0 && frac < 0.92
+                ? String(format: "正在下载 %@... %.0f%%", id, frac * 100)
+                : "正在加载 \(id)..."
+            onProgress?(frac, msg)
+        }
+
+        var warmed: PrefixCacheEntry?
+        if enablePrefixCache {
+            onProgress?(0.95, "正在预热 \(id)...")
+            let systemPrompt = TextRefinerPrompt.systemPrompt(hotwords: clampedHotwords)
+            warmed = try await Self.buildAndWarmPrefixCache(
+                container: loaded,
+                systemPrompt: systemPrompt,
+                warmDecodeShader: true
+            )
+        }
+
+        let loadMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
+        self.container = loaded
+        self.prefixCache = warmed
+        self.adHocModelId = id
+        self.loadedPreset = nil
+        return loadMs
+    }
+
+    /// Releases any loaded ad-hoc benchmark model and clears MLX cache.
+    public func unloadAdHocModel() {
+        unloadModel()
     }
 
     /// Switches to a new preset or disables refinement and releases model memory immediately.
@@ -248,10 +312,10 @@ public actor MLXTextRefiner: TextRefiner {
     /// Throws immediately if disabled or still downloading/loading so the caller falls back
     /// to Raw Transcript without stalling dictation.
     public func refine(_ request: RefineRequest) async throws -> String {
-        guard activePreset.isEnabled else {
+        guard activePreset.isEnabled || adHocModelId != nil else {
             throw RefinerError.disabled
         }
-        guard let container, loadedPreset == activePreset else {
+        guard let container, (loadedPreset == activePreset || adHocModelId != nil) else {
             throw RefinerError.notReady
         }
 
@@ -301,6 +365,7 @@ public actor MLXTextRefiner: TextRefiner {
             let prefillTokens: [Int]
             let workingCache: [KVCache]
             let prefixCount: Int
+            let shouldTrimWorkingCache: Bool
 
             if let entry = activeEntry, entry.isIntact {
                 let suffix: [Int]
@@ -342,12 +407,19 @@ public actor MLXTextRefiner: TextRefiner {
 
                 if matchedPrefix {
                     prefillTokens = suffix
-                    workingCache = entry.cache
+                    if entry.isTrimmable {
+                        workingCache = entry.cache
+                        shouldTrimWorkingCache = true
+                    } else {
+                        workingCache = entry.cache.map { $0.copy() }
+                        shouldTrimWorkingCache = false
+                    }
                     prefixCount = entry.prefixTokens.count
                 } else {
                     prefillTokens = suffix
                     workingCache = model.newCache(parameters: nil)
                     prefixCount = 0
+                    shouldTrimWorkingCache = false
                 }
             } else {
                 prefillTokens = try tokenizer.applyChatTemplate(
@@ -360,13 +432,14 @@ public actor MLXTextRefiner: TextRefiner {
                 )
                 workingCache = model.newCache(parameters: nil)
                 prefixCount = 0
+                shouldTrimWorkingCache = false
             }
 
             let tokEnd = ProcessInfo.processInfo.systemUptime
 
             defer {
                 Stream().synchronize()
-                if prefixCount > 0 {
+                if shouldTrimWorkingCache && prefixCount > 0 {
                     for layerCache in workingCache {
                         let extra = layerCache.offset - prefixCount
                         if extra > 0 {
@@ -525,6 +598,7 @@ public actor MLXTextRefiner: TextRefiner {
         prefixCache = nil
         container = nil
         loadedPreset = nil
+        adHocModelId = nil
         Memory.clearCache()
     }
 
@@ -690,8 +764,9 @@ public actor MLXTextRefiner: TextRefiner {
                     simple.step = 512
                 }
             }
+            let isTrimmable = canTrimPromptCache(cache)
 
-            if !prefixTokens.isEmpty && canTrimPromptCache(cache) {
+            if !prefixTokens.isEmpty {
                 let stepSize = 512
                 var offset = 0
                 var state: LMOutput.State?
@@ -710,25 +785,29 @@ public actor MLXTextRefiner: TextRefiner {
                 eval(cache)
 
                 // Compile 1-token decode Metal shaders during background startup warmup,
-                // then rewind the cache cleanly back to `prefixTokens.count`.
+                // preserving the prefix snapshot cleanly for both trimmable and hybrid caches.
                 if warmDecodeShader, let sampleToken = assistantHeaderTokens.first ?? prefixTokens.last {
+                    let warmCache = isTrimmable ? cache : cache.map { $0.copy() }
                     let dummyOut = model(
                         LMInput.Text(tokens: MLXArray([sampleToken]).reshaped([1, 1])),
-                        cache: cache,
+                        cache: warmCache,
                         state: state
                     )
                     let dummyTok = argMax(dummyOut.logits[0..., -1, 0...], axis: -1)
                     eval(dummyTok)
-                    trimPromptCache(cache, numTokens: 1)
+                    if isTrimmable {
+                        trimPromptCache(cache, numTokens: 1)
+                    }
                 }
                 Stream().synchronize()
             }
 
             return PrefixCacheEntry(
                 systemPrompt: systemPrompt,
-                prefixTokens: canTrimPromptCache(cache) ? prefixTokens : [],
+                prefixTokens: prefixTokens,
                 assistantHeaderTokens: assistantHeaderTokens,
                 fastMode: fastMode,
+                isTrimmable: isTrimmable,
                 cache: cache
             )
         }

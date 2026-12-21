@@ -5,7 +5,18 @@ public enum RefinerModelPreset: String, CaseIterable, Sendable, Equatable, Ident
     case off = "off"
     case small06B = "mlx-community/Qwen3-0.6B-4bit"
     case medium17B = "mlx-community/Qwen3-1.7B-4bit"
-    case large4B = "mlx-community/Qwen3-4B-4bit"
+    case large4B = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
+
+    /// Resolves a persisted raw value, seamlessly migrating legacy preset IDs.
+    public static func fromStoredRawValue(_ rawValue: String) -> RefinerModelPreset {
+        if let exact = RefinerModelPreset(rawValue: rawValue) {
+            return exact
+        }
+        if rawValue == "mlx-community/Qwen3-4B-4bit" {
+            return .large4B
+        }
+        return .off
+    }
 
     public var id: String { rawValue }
 
@@ -167,7 +178,7 @@ public enum TextRefinerGuardrail {
     // MARK: - Deterministic Chinese-Numeral + Technical-Unit Normalizer
 
     private static let multiCharUnitsPattern =
-        "GiB|MiB|KiB|TiB|GB|MB|KB|TB|PB|GHz|MHz|kHz|KHz|Hz|Gbps|Mbps|Kbps|kbps|bps|FPS|fps|bits|bit|Bits|Bit|Bytes|Byte|bytes|byte|mAh|kWh|Wh|ms|ns|us|μs|px|pt|dp|sp|rem|em|dB|nm|mm|cm|km|kg|mg|mL|ml"
+        "GiB|MiB|KiB|TiB|G B|M B|K B|T B|P B|H z|m s|GB|MB|KB|TB|PB|gb|mb|kb|tb|GHz|MHz|kHz|KHz|Hz|Gbps|Mbps|Kbps|kbps|bps|FPS|fps|bits|bit|Bits|Bit|Bytes|Byte|bytes|byte|mAh|kWh|Wh|ms|ns|us|μs|px|pt|dp|sp|rem|em|dB|nm|mm|cm|km|kg|mg|mL|ml"
 
     private static let singleCharUnitsPattern = "[BbKMGTWVxXD]"
 
@@ -234,7 +245,8 @@ public enum TextRefinerGuardrail {
                 leadingSeparator = ""
             }
             let middleSeparator = hasHyphen ? "-" : ""
-            result.replaceSubrange(fullMatchRange, with: leadingSeparator + arabic + middleSeparator + unitToken)
+            let normalizedUnit = unitToken.replacingOccurrences(of: " ", with: "")
+            result.replaceSubrange(fullMatchRange, with: leadingSeparator + arabic + middleSeparator + normalizedUnit)
         }
         return result
     }

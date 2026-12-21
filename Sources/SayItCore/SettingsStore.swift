@@ -97,7 +97,7 @@ public final class SettingsStore: @unchecked Sendable {
         let rawModel = defaults.string(forKey: Key.modelPreset) ?? ""
         let modelPreset = ASRModelPreset(rawValue: rawModel) ?? .large17B
         let rawRefiner = defaults.string(forKey: Key.refinerPreset) ?? ""
-        let refinerPreset = RefinerModelPreset(rawValue: rawRefiner) ?? .off
+        let refinerPreset = RefinerModelPreset.fromStoredRawValue(rawRefiner)
         let useHFMirror = defaults.object(forKey: Key.useHFMirror) as? Bool ?? false
         let hudEnabled = defaults.object(forKey: Key.hudEnabled) as? Bool ?? true
         let soundEnabled = defaults.object(forKey: Key.soundEnabled) as? Bool ?? true

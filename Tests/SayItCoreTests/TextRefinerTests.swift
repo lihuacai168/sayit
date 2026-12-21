@@ -161,4 +161,13 @@ final class TextRefinerTests: XCTestCase {
         let store2 = SettingsStore(defaults: suite)
         XCTAssertEqual(store2.current.refinerPreset, .medium17B)
     }
+
+    func testSettingsStoreMigratesLegacyQwen34BRefinerPreset() {
+        let suiteName = "sayit.refiner.migration.\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: suiteName)!
+        suite.set("mlx-community/Qwen3-4B-4bit", forKey: "sayit.refinerPreset")
+
+        let migratedStore = SettingsStore(defaults: suite)
+        XCTAssertEqual(migratedStore.current.refinerPreset, .large4B)
+        XCTAssertEqual(migratedStore.current.refinerPreset.rawValue, "mlx-community/Qwen3-4B-Instruct-2507-4bit")
 }

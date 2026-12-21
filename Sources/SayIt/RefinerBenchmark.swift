@@ -91,51 +91,95 @@ enum RefinerBenchmark {
         let useMirror = ProcessInfo.processInfo.environment["SAYIT_HF_MIRROR"] == "1"
         let abMode = CommandLine.arguments.contains("--ab")
         let only4B = CommandLine.arguments.contains("--4b")
-        let presets: [RefinerModelPreset] = only4B ? [.large4B] : RefinerModelPreset.activePresets
+
+        // Support `--models id1,id2,...` for evaluating arbitrary HuggingFace MLX models
+        let customModelIds: [String]? = {
+            if let idx = CommandLine.arguments.firstIndex(of: "--models"),
+               idx + 1 < CommandLine.arguments.count
+            {
+                return CommandLine.arguments[idx + 1]
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            }
+            return nil
+        }()
+
+        let targets: [(label: String, id: String, preset: RefinerModelPreset?)]
+        if let customModelIds, !customModelIds.isEmpty {
+            targets = customModelIds.map { id in
+                let short = id.split(separator: "/").last.map(String.init) ?? id
+                return (label: short, id: id, preset: nil)
+            }
+        } else {
+            let presets: [RefinerModelPreset] = only4B ? [.large4B] : RefinerModelPreset.activePresets
+            targets = presets.map { (label: $0.displayName, id: $0.rawValue, preset: $0) }
+        }
+
         print("=== SayIt Text Refiner Benchmark ===")
-        print("Presets: \(presets.map(\.rawValue).joined(separator: ", "))")
+        print("Models: \(targets.map(\.id).joined(separator: ", "))")
         print("Cases: \(cases.count), HF Mirror: \(useMirror), AB Mode: \(abMode)\n")
         fflush(stdout)
 
         let refiner = MLXTextRefiner(initialPreset: .off, useHFMirror: useMirror)
+        let sharedHotwords = ["Claude", "Gemini", "Swift", "MLX", "SayIt", "Python", "macOS"]
 
-        for preset in presets {
+        for target in targets {
             print("============================================================")
-            print("MODEL: \(preset.displayName) [\(preset.rawValue)]")
+            print("MODEL: \(target.label) [\(target.id)]")
             fflush(stdout)
-
-            // Realistic steady-state hotwords (shared across all dictation sessions in production)
-            let sharedHotwords = ["Claude", "Gemini", "Swift", "MLX", "SayIt", "Python", "macOS"]
-            await refiner.switchPreset(to: preset, useMirror: useMirror, hotwords: sharedHotwords)
 
             var loadMs = 0
             var loadError: String?
-            var lastPct = -1
-            while true {
-                let state = await refiner.currentState
-                switch state {
-                case .loading(_, let progress, let message):
-                    let pct = Int(progress * 100)
-                    if pct >= lastPct + 10 || lastPct < 0 {
-                        lastPct = pct
-                        print("  [load] \(pct)% - \(message)")
-                        fflush(stdout)
+
+            if let preset = target.preset {
+                await refiner.switchPreset(to: preset, useMirror: useMirror, hotwords: sharedHotwords)
+                var lastPct = -1
+                while true {
+                    let state = await refiner.currentState
+                    switch state {
+                    case .loading(_, let progress, let message):
+                        let pct = Int(progress * 100)
+                        if pct >= lastPct + 10 || lastPct < 0 {
+                            lastPct = pct
+                            print("  [load] \(pct)% - \(message)")
+                            fflush(stdout)
+                        }
+                        try? await Task.sleep(for: .milliseconds(250))
+                    case .ready(_, let ms):
+                        loadMs = ms
+                        loadError = nil
+                        break
+                    case .failed(_, let reason):
+                        loadError = reason
+                        break
+                    case .disabled:
+                        loadError = "disabled"
+                        break
                     }
-                    try? await Task.sleep(for: .milliseconds(250))
-                case .ready(_, let ms):
-                    loadMs = ms
-                    loadError = nil
-                    break
-                case .failed(_, let reason):
-                    loadError = reason
-                    break
-                case .disabled:
-                    loadError = "disabled"
-                    break
+                    if case .ready = state { break }
+                    if case .failed = state { break }
+                    if case .disabled = state { break }
                 }
-                if case .ready = state { break }
-                if case .failed = state { break }
-                if case .disabled = state { break }
+            } else {
+                final class PctBox: @unchecked Sendable { var last = -1 }
+                let pctBox = PctBox()
+                do {
+                    loadMs = try await refiner.loadAdHocModel(
+                        id: target.id,
+                        useMirror: useMirror,
+                        hotwords: sharedHotwords
+                    ) { progress, message in
+                        let pct = Int(progress * 100)
+                        if pct >= pctBox.last + 10 || pctBox.last < 0 {
+                            pctBox.last = pct
+                            print("  [load] \(pct)% - \(message)")
+                            fflush(stdout)
+                        }
+                    }
+                } catch {
+                    loadError = error.localizedDescription
+                }
             }
 
             if let loadError {
@@ -239,7 +283,7 @@ enum RefinerBenchmark {
 
                 var summary = String(
                     format: "  SUMMARY [%@ | %@]: refined=%d/%d | avg=%.0f ms | p50=%.0f ms | max=%.0f ms | active=%.0f MB | cache=%.0f MB",
-                    preset.shortName, mode.name, refinedCount, cases.count, avg, p50, maxMs, postActiveMB, postCacheMB
+                    target.label, mode.name, refinedCount, cases.count, avg, p50, maxMs, postActiveMB, postCacheMB
                 )
                 if !baselineOutputs.isEmpty && (mode.prefixCache || mode.asyncPipelining) {
                     summary += " | exact_match=\(matchBaselineCount)/\(cases.count)"
@@ -248,8 +292,12 @@ enum RefinerBenchmark {
                 fflush(stdout)
             }
 
-            // Unload before loading next preset so memory measurements stay isolated
-            await refiner.switchPreset(to: .off, useMirror: useMirror)
+            // Unload before loading next model so memory measurements stay isolated
+            if target.preset != nil {
+                await refiner.switchPreset(to: .off, useMirror: useMirror)
+            } else {
+                await refiner.unloadAdHocModel()
+            }
             try? await Task.sleep(for: .milliseconds(300))
         }
     }
