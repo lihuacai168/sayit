@@ -23,7 +23,14 @@ public enum ASRModelPreset: String, CaseIterable, Sendable, Equatable, Identifia
     public var sizeHint: String {
         switch self {
         case .large17B: return "约 1.8 GB · 8-bit · 推荐 16GB+ 内存"
-        case .small06B: return "约 400 MB · 4-bit · 适合 8GB/16GB 内存"
+        case .small06B: return "约 700 MB · 4-bit · 适合 8GB/16GB 内存"
+        }
+    }
+
+    public var estimatedSizeMB: Double {
+        switch self {
+        case .large17B: return 1850.0
+        case .small06B: return 700.0
         }
     }
 }

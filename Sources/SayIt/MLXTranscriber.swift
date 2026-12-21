@@ -124,16 +124,36 @@ public actor MLXTranscriber: ASRTranscriber {
         setState(.loading(preset: preset, progress: 0.0, message: "正在准备 \(preset.displayName)..."))
 
         let task = Task<Void, Error>(priority: .userInitiated) {
+            let localSnapshot = Self.findExistingHuggingFaceSnapshot(modelId: preset.rawValue)
+            let monitorTask: Task<Void, Never>? = localSnapshot == nil ? Task.detached(priority: .utility) {
+                let modelDir = Self.speechSwiftCacheDirectory(for: preset)
+                let estMB = preset.estimatedSizeMB
+                while !Task.isCancelled {
+                    let bytes = Self.directorySizeBytes(at: modelDir)
+                    if bytes > 0 {
+                        let mb = Double(bytes) / (1024.0 * 1024.0)
+                        let pct = min(0.78, (mb / estMB) * 0.78)
+                        let msg = String(format: "正在下载权重... %.0f MB / ~%.0f MB", mb, estMB)
+                        stateHandler?(.loading(preset: preset, progress: pct, message: msg))
+                    }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+            } : nil
+
+            defer { monitorTask?.cancel() }
+
             do {
                 let t0 = ProcessInfo.processInfo.systemUptime
-                let localSnapshot = Self.findExistingHuggingFaceSnapshot(modelId: preset.rawValue)
 
                 let loaded = try await Qwen3ASRModel.fromPretrained(
                     modelId: preset.rawValue,
                     cacheDir: localSnapshot,
                     offlineMode: localSnapshot != nil,
                     progressHandler: { progress, status in
-                        stateHandler?(.loading(preset: preset, progress: progress, message: status))
+                        if progress >= 0.80 || localSnapshot != nil {
+                            monitorTask?.cancel()
+                            stateHandler?(.loading(preset: preset, progress: progress, message: status))
+                        }
                     }
                 )
                 try Task.checkCancellation()
@@ -172,24 +192,44 @@ public actor MLXTranscriber: ASRTranscriber {
         }
     }
 
+    /// Returns the default cache directory used by `speech-swift`'s HuggingFaceDownloader.
+    private static func speechSwiftCacheDirectory(for preset: ASRModelPreset) -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/qwen3-speech/models")
+            .appendingPathComponent(preset.rawValue)
+    }
+
+    /// Recursively sums file sizes under `url` (including `.incomplete/` downloads).
+    private static func directorySizeBytes(at url: URL) -> UInt64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: []
+        ) else {
+            return 0
+        }
+        var total: UInt64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize
+            else { continue }
+            total += UInt64(max(0, size))
+        }
+        return total
+    }
+
     /// Checks whether the model weights appear to already be cached locally on disk.
     public static func hasLocalCache(for preset: ASRModelPreset) -> Bool {
         if findExistingHuggingFaceSnapshot(modelId: preset.rawValue) != nil {
             return true
         }
         let fm = FileManager.default
-        let sanitized = preset.rawValue.replacingOccurrences(of: "/", with: "_")
-        let candidates = [
-            fm.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Caches/huggingface/hub/models--" + preset.rawValue.replacingOccurrences(of: "/", with: "--")),
-            fm.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Caches/qwen3-speech")
-                .appendingPathComponent(sanitized),
-            fm.homeDirectoryForCurrentUser
-                .appendingPathComponent(".cache/qwen3-speech")
-                .appendingPathComponent(sanitized),
-        ]
-        for dir in candidates where fm.fileExists(atPath: dir.appendingPathComponent("config.json").path) {
+        let speechDir = speechSwiftCacheDirectory(for: preset)
+        if fm.fileExists(atPath: speechDir.appendingPathComponent("config.json").path),
+           fm.fileExists(atPath: speechDir.appendingPathComponent("vocab.json").path)
+        {
             return true
         }
         return false

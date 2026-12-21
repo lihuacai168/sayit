@@ -259,17 +259,24 @@ private struct ModelSetupCard: View {
             switch state.modelState {
             case .loading(_, let progress, let message):
                 VStack(alignment: .leading, spacing: 4) {
-                    ProgressView(value: min(max(progress, 0.0), 1.0))
-                        .progressViewStyle(.linear)
+                    if progress > 0.005 {
+                        ProgressView(value: min(max(progress, 0.0), 1.0))
+                            .progressViewStyle(.linear)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                    }
                     HStack {
                         Text(message)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer()
-                        Text("\(Int(progress * 100))%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        if progress > 0.005 {
+                            Text("\(Int(progress * 100))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             case .failed(_, let reason):
