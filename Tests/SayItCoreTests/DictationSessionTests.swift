@@ -31,6 +31,24 @@ private final class MockTranscriber: ASRTranscriber, @unchecked Sendable {
     }
 }
 
+private final class MockRefiner: TextRefiner, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _lastRequest: RefineRequest?
+    private var _callCount = 0
+    var handler: @Sendable (RefineRequest) async throws -> String = { $0.rawTranscript }
+
+    var lastRequest: RefineRequest? { lock.withLock { _lastRequest } }
+    var callCount: Int { lock.withLock { _callCount } }
+
+    func refine(_ request: RefineRequest) async throws -> String {
+        lock.withLock {
+            _lastRequest = request
+            _callCount += 1
+        }
+        return try await handler(request)
+    }
+}
+
 private final class MockInserter: TextInserter, @unchecked Sendable {
     var inserted: [(String, Bool)] = []
     func insert(_ text: String, restoreClipboard: Bool) {
@@ -60,6 +78,7 @@ final class DictationSessionTests: XCTestCase {
         let dict = UserDictionary(url: dictURL)
         let recorder = MockRecorder()
         let transcriber = MockTranscriber()
+        let refiner = MockRefiner()
         let inserter = MockInserter()
         let feedback = MockFeedback()
 
@@ -69,6 +88,7 @@ final class DictationSessionTests: XCTestCase {
             dictionary: dict,
             recorder: recorder,
             transcriber: transcriber,
+            refiner: refiner,
             inserter: inserter,
             feedback: feedback,
             clock: { clock.now }
@@ -91,10 +111,108 @@ final class DictationSessionTests: XCTestCase {
 
         XCTAssertEqual(session.state, .idle)
         XCTAssertTrue(recorder.stopped)
+        XCTAssertEqual(refiner.callCount, 0)
         XCTAssertEqual(inserter.inserted.count, 1)
         XCTAssertEqual(inserter.inserted.first?.0, "hello world")
         XCTAssertTrue(feedback.events.contains(.recordingStarted))
         XCTAssertTrue(feedback.events.contains(.recordingStopped))
         XCTAssertTrue(feedback.events.contains(.transcribingStarted))
+        XCTAssertFalse(feedback.events.contains(.refiningStarted))
+    }
+
+    func testRefinerEnabledFlowPassesHotwordsAndEmitsRefinedEvent() async throws {
+        let suite = UserDefaults(suiteName: "sayit.test.\(UUID().uuidString)")!
+        let settings = SettingsStore(defaults: suite)
+        settings.update { $0.refinerPreset = .medium17B }
+
+        let dictURL = FileManager.default.temporaryDirectory.appendingPathComponent("dict-\(UUID().uuidString).json")
+        try """
+        { "enabled": true, "hotwords": ["Claude", "MLX"] }
+        """.write(to: dictURL, atomically: true, encoding: .utf8)
+        let dict = UserDictionary(url: dictURL)
+
+        let recorder = MockRecorder()
+        let transcriber = MockTranscriber()
+        transcriber.resultText = "嗯那个我们用克劳德和MLX来写"
+
+        let refiner = MockRefiner()
+        refiner.handler = { _ in "我们用 Claude 和 MLX 来写。" }
+
+        let inserter = MockInserter()
+        let feedback = MockFeedback()
+        let clock = SessionTestClock(10.0)
+
+        let session = DictationSession(
+            settingsStore: settings,
+            dictionary: dict,
+            recorder: recorder,
+            transcriber: transcriber,
+            refiner: refiner,
+            inserter: inserter,
+            feedback: feedback,
+            clock: { clock.now }
+        )
+
+        let chunk = (0..<8_000).map { i in Float(0.2 * sin(2.0 * .pi * 440.0 * Double(i) / 16_000.0)) }
+        await session.runTranscription(frames: [chunk], duration: 1.0)
+
+        XCTAssertEqual(session.state, .idle)
+        XCTAssertEqual(refiner.callCount, 1)
+        XCTAssertEqual(refiner.lastRequest?.hotwords, ["Claude", "MLX"])
+        XCTAssertEqual(inserter.inserted.first?.0, "我们用 Claude 和 MLX 来写。")
+        XCTAssertTrue(feedback.events.contains(.refiningStarted))
+
+        let transcribedEvent = feedback.events.compactMap { event -> (String, String, Bool)? in
+            if case .transcribed(let text, let rawText, let wasRefined, _, _) = event {
+                return (text, rawText, wasRefined)
+            }
+            return nil
+        }.first
+        XCTAssertEqual(transcribedEvent?.0, "我们用 Claude 和 MLX 来写。")
+        XCTAssertEqual(transcribedEvent?.1, "嗯那个我们用克劳德和MLX来写")
+        XCTAssertEqual(transcribedEvent?.2, true)
+    }
+
+    func testRefinerFailureFallsBackSilentlyToRawTranscript() async throws {
+        let suite = UserDefaults(suiteName: "sayit.test.\(UUID().uuidString)")!
+        let settings = SettingsStore(defaults: suite)
+        settings.update { $0.refinerPreset = .small06B }
+
+        let dictURL = FileManager.default.temporaryDirectory.appendingPathComponent("empty-\(UUID().uuidString).json")
+        let dict = UserDictionary(url: dictURL)
+        let recorder = MockRecorder()
+        let transcriber = MockTranscriber()
+        transcriber.resultText = "嗯明天开会"
+
+        struct Boom: Error {}
+        let refiner = MockRefiner()
+        refiner.handler = { _ in throw Boom() }
+
+        let inserter = MockInserter()
+        let feedback = MockFeedback()
+
+        let session = DictationSession(
+            settingsStore: settings,
+            dictionary: dict,
+            recorder: recorder,
+            transcriber: transcriber,
+            refiner: refiner,
+            inserter: inserter,
+            feedback: feedback
+        )
+
+        let chunk = (0..<8_000).map { i in Float(0.2 * sin(2.0 * .pi * 440.0 * Double(i) / 16_000.0)) }
+        await session.runTranscription(frames: [chunk], duration: 1.0)
+
+        XCTAssertEqual(inserter.inserted.first?.0, "嗯明天开会")
+        let transcribedEvent = feedback.events.compactMap { event -> (String, String, Bool)? in
+            if case .transcribed(let text, let rawText, let wasRefined, _, _) = event {
+                return (text, rawText, wasRefined)
+            }
+            return nil
+        }.first
+        XCTAssertEqual(transcribedEvent?.0, "嗯明天开会")
+        XCTAssertEqual(transcribedEvent?.1, "嗯明天开会")
+        XCTAssertEqual(transcribedEvent?.2, false)
     }
 }

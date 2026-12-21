@@ -7,6 +7,7 @@ dist/
 *.xcodeproj
 *.xcworkspace
 xcuserdata/
+*.profraw
 
 # macOS & editor noise
 .DS_Store

@@ -7,32 +7,44 @@ final class OnboardingState: ObservableObject {
     @Published var snapshot: PermissionSnapshot = PermissionsManager.currentSnapshot()
     @Published var needsRelaunch: Bool = false
     @Published var selectedModel: ASRModelPreset
+    @Published var selectedRefiner: RefinerModelPreset
     @Published var useHFMirror: Bool
     @Published var modelState: MLXTranscriber.LoadState
+    @Published var refinerState: MLXTextRefiner.LoadState
 
     private var timer: Timer?
     private let onActivate: () -> Bool
     private let onSelectModel: (ASRModelPreset, Bool) -> Void
+    private let onSelectRefiner: (RefinerModelPreset, Bool) -> Void
     private let onRetryDownload: (Bool) -> Void
+    private let onRetryRefiner: (Bool) -> Void
     private let onToggleMirror: (Bool) -> Void
     private let onComplete: () -> Void
 
     init(
         initialModel: ASRModelPreset,
+        initialRefiner: RefinerModelPreset,
         initialUseMirror: Bool,
         initialModelState: MLXTranscriber.LoadState,
+        initialRefinerState: MLXTextRefiner.LoadState,
         onActivate: @escaping () -> Bool,
         onSelectModel: @escaping (ASRModelPreset, Bool) -> Void,
+        onSelectRefiner: @escaping (RefinerModelPreset, Bool) -> Void,
         onRetryDownload: @escaping (Bool) -> Void,
+        onRetryRefiner: @escaping (Bool) -> Void,
         onToggleMirror: @escaping (Bool) -> Void,
         onComplete: @escaping () -> Void
     ) {
         self.selectedModel = initialModel
+        self.selectedRefiner = initialRefiner
         self.useHFMirror = initialUseMirror
         self.modelState = initialModelState
+        self.refinerState = initialRefinerState
         self.onActivate = onActivate
         self.onSelectModel = onSelectModel
+        self.onSelectRefiner = onSelectRefiner
         self.onRetryDownload = onRetryDownload
+        self.onRetryRefiner = onRetryRefiner
         self.onToggleMirror = onToggleMirror
         self.onComplete = onComplete
     }
@@ -61,9 +73,19 @@ final class OnboardingState: ObservableObject {
         selectedModel = newState.preset
     }
 
+    func updateRefinerState(_ newState: MLXTextRefiner.LoadState) {
+        refinerState = newState
+        selectedRefiner = newState.preset
+    }
+
     func chooseModel(_ preset: ASRModelPreset) {
         selectedModel = preset
         onSelectModel(preset, useHFMirror)
+    }
+
+    func chooseRefiner(_ preset: RefinerModelPreset) {
+        selectedRefiner = preset
+        onSelectRefiner(preset, useHFMirror)
     }
 
     func setMirror(_ enabled: Bool) {
@@ -73,6 +95,10 @@ final class OnboardingState: ObservableObject {
 
     func retryModelDownload() {
         onRetryDownload(useHFMirror)
+    }
+
+    func retryRefinerDownload() {
+        onRetryRefiner(useHFMirror)
     }
 
     func refresh() {
@@ -148,6 +174,8 @@ private struct OnboardingView: View {
                 }
 
                 ModelSetupCard(state: state)
+
+                RefinerSetupCard(state: state)
             }
 
             Divider()
@@ -165,8 +193,8 @@ private struct OnboardingView: View {
                 .disabled(!state.canFinish)
             }
         }
-        .padding(24)
-        .frame(width: 560)
+        .padding(20)
+        .frame(width: 580)
     }
 
     @ViewBuilder
@@ -343,6 +371,186 @@ private struct ModelSetupCard: View {
     }
 }
 
+private struct RefinerSetupCard: View {
+    @ObservedObject var state: OnboardingState
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: statusIcon)
+                    .font(.system(size: 20))
+                    .foregroundStyle(statusColor)
+                    .frame(width: 26)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("5. 文本精修模型 (可选 · MLX LLM)")
+                        .font(.headline)
+                    Text("自动去除“嗯/啊/那个”等语气词并润色长句标点，默认关闭，不阻塞开始使用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                statusBadge
+            }
+
+            LazyVGrid(columns: columns, spacing: 8) {
+                ForEach(RefinerModelPreset.allCases) { preset in
+                    let isSelected = state.selectedRefiner == preset
+                    Button {
+                        state.chooseRefiner(preset)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                                Text(cardTitle(for: preset))
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
+                            Text(cardHint(for: preset))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 20)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(
+                            isSelected ? Color.accentColor.opacity(0.1) : Color(nsColor: .windowBackgroundColor),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(isSelected ? Color.accentColor.opacity(0.6) : Color.secondary.opacity(0.2), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            switch state.refinerState {
+            case .loading(_, let progress, let message):
+                VStack(alignment: .leading, spacing: 4) {
+                    if progress > 0.005 {
+                        ProgressView(value: min(max(progress, 0.0), 1.0))
+                            .progressViewStyle(.linear)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                    }
+                    HStack {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        if progress > 0.005 {
+                            Text("\(Int(progress * 100))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            case .failed(_, let reason):
+                HStack(spacing: 8) {
+                    Text("下载/加载失败：\(reason)")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("重试下载") {
+                        state.retryRefinerDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            case .disabled, .ready:
+                EmptyView()
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(borderColor, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        switch state.refinerState {
+        case .ready(_, let loadMs):
+            Text("已就绪 (\(loadMs)ms)")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.green)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(.green.opacity(0.12), in: Capsule())
+        case .disabled:
+            Text("未开启")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.secondary.opacity(0.12), in: Capsule())
+        case .loading, .failed:
+            EmptyView()
+        }
+    }
+
+    private var statusIcon: String {
+        switch state.refinerState {
+        case .ready: return "sparkles"
+        case .failed: return "xmark.circle.fill"
+        case .loading: return "arrow.down.circle.fill"
+        case .disabled: return "sparkles"
+        }
+    }
+
+    private var statusColor: Color {
+        switch state.refinerState {
+        case .ready: return .green
+        case .failed: return .red
+        case .loading: return .blue
+        case .disabled: return .secondary
+        }
+    }
+
+    private var borderColor: Color {
+        switch state.refinerState {
+        case .ready: return Color.green.opacity(0.35)
+        case .failed: return Color.red.opacity(0.35)
+        case .loading, .disabled: return Color.secondary.opacity(0.2)
+        }
+    }
+
+    private func cardTitle(for preset: RefinerModelPreset) -> String {
+        switch preset {
+        case .off: return "关闭 (纯语音识别)"
+        case .small06B: return "Qwen3 0.6B (轻量极速)"
+        case .medium17B: return "Qwen3 1.7B (均衡推荐)"
+        case .large4B: return "Qwen3 4B (高精度)"
+        }
+    }
+
+    private func cardHint(for preset: RefinerModelPreset) -> String {
+        switch preset {
+        case .off: return "零额外内存 · 最低延迟"
+        case .small06B: return "约 400 MB · 4-bit · 8GB 友好"
+        case .medium17B: return "约 970 MB · 4-bit · 16GB 推荐"
+        case .large4B: return "约 2.3 GB · 4-bit · 32GB+ 推荐"
+        }
+    }
+}
+
 private struct PermissionRow: View {
     let title: String
     let description: String
@@ -395,11 +603,15 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
     func show(
         initialModel: ASRModelPreset,
+        initialRefiner: RefinerModelPreset,
         initialUseMirror: Bool,
         initialModelState: MLXTranscriber.LoadState,
+        initialRefinerState: MLXTextRefiner.LoadState,
         onActivate: @escaping () -> Bool,
         onSelectModel: @escaping (ASRModelPreset, Bool) -> Void,
+        onSelectRefiner: @escaping (RefinerModelPreset, Bool) -> Void,
         onRetryDownload: @escaping (Bool) -> Void,
+        onRetryRefiner: @escaping (Bool) -> Void,
         onToggleMirror: @escaping (Bool) -> Void,
         onComplete: @escaping () -> Void
     ) {
@@ -407,17 +619,22 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             existing.makeKeyAndOrderFront(nil)
             NSApplication.shared.activate(ignoringOtherApps: true)
             state?.updateModelState(initialModelState)
+            state?.updateRefinerState(initialRefinerState)
             state?.refresh()
             return
         }
 
         let state = OnboardingState(
             initialModel: initialModel,
+            initialRefiner: initialRefiner,
             initialUseMirror: initialUseMirror,
             initialModelState: initialModelState,
+            initialRefinerState: initialRefinerState,
             onActivate: onActivate,
             onSelectModel: onSelectModel,
+            onSelectRefiner: onSelectRefiner,
             onRetryDownload: onRetryDownload,
+            onRetryRefiner: onRetryRefiner,
             onToggleMirror: onToggleMirror,
             onComplete: { [weak self] in
                 self?.close()
@@ -444,6 +661,10 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
     func updateModelState(_ newState: MLXTranscriber.LoadState) {
         state?.updateModelState(newState)
+    }
+
+    func updateRefinerState(_ newState: MLXTextRefiner.LoadState) {
+        state?.updateRefinerState(newState)
     }
 
     func close() {

@@ -62,10 +62,17 @@ public final class UserDictionary: @unchecked Sendable {
     }
 
     public func hotwordsString() -> String {
+        hotwordsList().joined(separator: ", ")
+    }
+
+    public func hotwordsList(limit: Int? = nil) -> [String] {
         _ = reload()
         return lock.withLock {
-            guard enabled, !hotwords.isEmpty else { return "" }
-            return hotwords.joined(separator: ", ")
+            guard enabled, !hotwords.isEmpty else { return [] }
+            if let limit {
+                return Array(hotwords.prefix(max(0, limit)))
+            }
+            return hotwords
         }
     }
 

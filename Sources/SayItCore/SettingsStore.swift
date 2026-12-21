@@ -40,6 +40,7 @@ public struct AppSettings: Sendable, Equatable {
     public var hotkey2: String
     public var language: String
     public var modelPreset: ASRModelPreset
+    public var refinerPreset: RefinerModelPreset
     public var useHFMirror: Bool
     public var hudEnabled: Bool
     public var soundEnabled: Bool
@@ -52,6 +53,7 @@ public struct AppSettings: Sendable, Equatable {
         hotkey2: String = "",
         language: String = "",
         modelPreset: ASRModelPreset = .large17B,
+        refinerPreset: RefinerModelPreset = .off,
         useHFMirror: Bool = false,
         hudEnabled: Bool = true,
         soundEnabled: Bool = true,
@@ -61,6 +63,7 @@ public struct AppSettings: Sendable, Equatable {
         self.hotkey2 = hotkey2
         self.language = language
         self.modelPreset = modelPreset
+        self.refinerPreset = refinerPreset
         self.useHFMirror = useHFMirror
         self.hudEnabled = hudEnabled
         self.soundEnabled = soundEnabled
@@ -75,6 +78,7 @@ public final class SettingsStore: @unchecked Sendable {
         static let hotkey2 = "sayit.hotkey2"
         static let language = "sayit.language"
         static let modelPreset = "sayit.modelPreset"
+        static let refinerPreset = "sayit.refinerPreset"
         static let useHFMirror = "sayit.useHFMirror"
         static let hudEnabled = "sayit.hudEnabled"
         static let soundEnabled = "sayit.soundEnabled"
@@ -92,6 +96,8 @@ public final class SettingsStore: @unchecked Sendable {
         let language = defaults.string(forKey: Key.language)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let rawModel = defaults.string(forKey: Key.modelPreset) ?? ""
         let modelPreset = ASRModelPreset(rawValue: rawModel) ?? .large17B
+        let rawRefiner = defaults.string(forKey: Key.refinerPreset) ?? ""
+        let refinerPreset = RefinerModelPreset(rawValue: rawRefiner) ?? .off
         let useHFMirror = defaults.object(forKey: Key.useHFMirror) as? Bool ?? false
         let hudEnabled = defaults.object(forKey: Key.hudEnabled) as? Bool ?? true
         let soundEnabled = defaults.object(forKey: Key.soundEnabled) as? Bool ?? true
@@ -102,6 +108,7 @@ public final class SettingsStore: @unchecked Sendable {
             hotkey2: hotkey2,
             language: language,
             modelPreset: modelPreset,
+            refinerPreset: refinerPreset,
             useHFMirror: useHFMirror,
             hudEnabled: hudEnabled,
             soundEnabled: soundEnabled,
@@ -121,6 +128,7 @@ public final class SettingsStore: @unchecked Sendable {
             defaults.set(cached.hotkey2, forKey: Key.hotkey2)
             defaults.set(cached.language, forKey: Key.language)
             defaults.set(cached.modelPreset.rawValue, forKey: Key.modelPreset)
+            defaults.set(cached.refinerPreset.rawValue, forKey: Key.refinerPreset)
             defaults.set(cached.useHFMirror, forKey: Key.useHFMirror)
             defaults.set(cached.hudEnabled, forKey: Key.hudEnabled)
             defaults.set(cached.soundEnabled, forKey: Key.soundEnabled)

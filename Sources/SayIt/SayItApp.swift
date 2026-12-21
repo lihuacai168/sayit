@@ -7,6 +7,16 @@ import ServiceManagement
 @main
 struct SayItMain {
     static func main() {
+        if CommandLine.arguments.contains("--benchmark-refiner") {
+            let mainRunLoop = CFRunLoopGetMain()
+            Task.detached(priority: .userInitiated) {
+                await RefinerBenchmark.run()
+                CFRunLoopStop(mainRunLoop)
+            }
+            CFRunLoopRun()
+            return
+        }
+
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = SayItAppDelegate()
@@ -22,13 +32,18 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
     private var hotkeyEngine: HotkeyEngine!
     private var hotkeyBridge: CGEventHotkeyBridge!
     private var transcriber: MLXTranscriber!
+    private var refiner: MLXTextRefiner!
     private var session: DictationSession!
     private var hud: FloatingHUD!
     private var soundPlayer: SystemSoundPlayer!
     private let onboarding = OnboardingWindowController()
 
     private var latestModelState: MLXTranscriber.LoadState = .idle(preset: .large17B)
+    private var latestRefinerState: MLXTextRefiner.LoadState = .disabled
     private var modelStatusText: String = "Qwen3-ASR 1.7B · 加载中..."
+    private var refinerStatusText: String = "关闭"
+    private var refinerFailed: Bool = false
+    private var lastRawTranscript: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -39,7 +54,11 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
         settingsStore = SettingsStore()
         let cfg = settingsStore.current
         latestModelState = .idle(preset: cfg.modelPreset)
+        latestRefinerState = cfg.refinerPreset.isEnabled
+            ? .loading(preset: cfg.refinerPreset, progress: 0.0, message: "等待加载 \(cfg.refinerPreset.shortName)...")
+            : .disabled
         modelStatusText = "Qwen3-ASR \(cfg.modelPreset.shortName) · 加载中..."
+        refinerStatusText = cfg.refinerPreset.isEnabled ? "\(cfg.refinerPreset.shortName) · 加载中..." : "关闭"
 
         dictionary = UserDictionary(url: dictURL) { msg in
             fputs("\(msg)\n", stderr)
@@ -62,11 +81,21 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
             }
         }
 
+        refiner = MLXTextRefiner(
+            initialPreset: cfg.refinerPreset,
+            useHFMirror: cfg.useHFMirror
+        ) { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.handleRefinerState(state)
+            }
+        }
+
         session = DictationSession(
             settingsStore: settingsStore,
             dictionary: dictionary,
             recorder: AVAudioRecorderAdapter(),
             transcriber: transcriber,
+            refiner: refiner,
             inserter: MacOSPasteInserter(),
             feedback: self
         )
@@ -75,6 +104,10 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
             callbacks: MenuCallbacks(
                 onToggleRecord: { [weak self] in self?.handleToggleRecordRequest() },
                 onSelectModel: { [weak self] preset in self?.selectModel(preset) },
+                onSelectRefiner: { [weak self] preset in self?.selectRefiner(preset) },
+                onRetryRefiner: { [weak self] in self?.retryRefiner() },
+                onToggleMirror: { [weak self] in self?.toggleMirrorFromMenu() },
+                onCopyLastRawTranscript: { [weak self] in self?.copyLastRawTranscript() },
                 onToggleHUD: { [weak self] in self?.toggleHUD() },
                 onToggleSound: { [weak self] in self?.toggleSound() },
                 onToggleRestoreClipboard: { [weak self] in self?.toggleRestoreClipboard() },
@@ -87,7 +120,10 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
                 onQuit: { [weak self] in self?.quitApp() },
                 getSnapshot: { [weak self] in self?.makeSnapshot() ?? MenuSnapshot(
                     appVersion: SayItCoreVersion.current,
-                    modelStatus: "", activeModel: .large17B, hotkeysDisplay: "", hotkey1: "", hotkey2: "",
+                    modelStatus: "", activeModel: .large17B,
+                    refinerStatus: "关闭", activeRefiner: .off, refinerFailed: false,
+                    useHFMirror: false, lastRawTranscript: nil,
+                    hotkeysDisplay: "", hotkey1: "", hotkey2: "",
                     hudVisible: true, soundEnabled: true, restoreClipboard: true,
                     launchAtLogin: false, sessionActive: false, dictCount: 0
                 ) }
@@ -103,9 +139,10 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
 
         let hasCache = MLXTranscriber.hasLocalCache(for: cfg.modelPreset)
 
-        // Start loading the selected model immediately in background
+        // Start loading the selected model(s) immediately in background
         Task {
             await transcriber.preload()
+            await refiner.preload()
         }
 
         // Show onboarding if permissions are missing OR model isn't cached yet
@@ -146,16 +183,19 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
         case .transcribingStarted:
             hud.setMenuBarTitle("⏳")
             hud.showMessage("识别中...")
+        case .refiningStarted:
+            hud.setMenuBarTitle("✨")
+            hud.showMessage("精修中...")
         case .emptyResult(_, _, let peak, _):
             hud.setMenuBarTitle("🎙")
             soundPlayer.playError()
             let hint = peak < 0.01 ? "未检测到声音" : "未识别到内容"
             hud.showMessage(hint, autoHideAfter: 2.0)
-        case .transcribed(let text, _, _, let elapsed):
+        case .transcribed(let text, let rawText, let wasRefined, _, _):
+            lastRawTranscript = (wasRefined && text != rawText) ? rawText : nil
             hud.setMenuBarTitle("🎙")
+            hud.hide()
             soundPlayer.playDone()
-            let preview = text.count > 16 ? String(text.prefix(16)) + "…" : text
-            hud.showMessage(String(format: "✓ %@ (%.2fs)", preview, elapsed), autoHideAfter: 1.8)
         case .failed(let reason):
             hud.stopRecordingIndicator()
             hud.setMenuBarTitle("🎙")
@@ -171,21 +211,42 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
         switch state {
         case .idle(let preset):
             modelStatusText = "Qwen3-ASR \(preset.shortName) · 未加载"
-        case .loading(let preset, let progress, let message):
+        case .loading(let preset, let progress, _):
             let pct = Int(progress * 100)
             modelStatusText = "Qwen3-ASR \(preset.shortName) · 加载 \(pct)%"
             hud.setMenuBarTitle("⬇️")
-            hud.showMessage("\(message) (\(pct)%)")
         case .ready(let preset, let loadMs):
             modelStatusText = "Qwen3-ASR \(preset.shortName) · 就绪 (\(loadMs)ms)"
             if PermissionsManager.currentSnapshot().allGranted {
                 hud.setMenuBarTitle("🎙")
             }
-            hud.showMessage("✓ Qwen3-ASR \(preset.shortName) 已就绪", autoHideAfter: 2.0)
         case .failed(let preset, let reason):
             modelStatusText = "Qwen3-ASR \(preset.shortName) · 加载失败"
             hud.setMenuBarTitle("⚠️")
             hud.showMessage("❌ 模型加载失败: \(reason)", autoHideAfter: 4.0)
+        }
+    }
+
+    private func handleRefinerState(_ state: MLXTextRefiner.LoadState) {
+        latestRefinerState = state
+        onboarding.updateRefinerState(state)
+        switch state {
+        case .disabled:
+            refinerStatusText = "关闭"
+            refinerFailed = false
+        case .loading(let preset, let progress, _):
+            let pct = Int(progress * 100)
+            refinerStatusText = "\(preset.shortName) · 加载 \(pct)%"
+            refinerFailed = false
+        case .ready(let preset, let loadMs):
+            refinerStatusText = "\(preset.shortName) · 就绪 (\(loadMs)ms)"
+            refinerFailed = false
+        case .failed(let preset, let reason):
+            refinerStatusText = "\(preset.shortName) · 加载失败"
+            refinerFailed = true
+            if !session.isActive {
+                hud.showMessage("❌ 精修模型加载失败: \(reason)", autoHideAfter: 4.0)
+            }
         }
     }
 
@@ -221,6 +282,42 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
         if !hasCache {
             showOnboarding()
         }
+    }
+
+    private func selectRefiner(_ preset: RefinerModelPreset) {
+        let updated = settingsStore.update { $0.refinerPreset = preset }
+        if !preset.isEnabled {
+            lastRawTranscript = nil
+            hud.showMessage("已关闭文本精修，已释放内存", autoHideAfter: 1.8)
+        }
+        Task {
+            await refiner.switchPreset(to: preset, useMirror: updated.useHFMirror)
+        }
+    }
+
+    private func retryRefiner() {
+        let useMirror = settingsStore.current.useHFMirror
+        Task {
+            await refiner.retryLoad(useMirror: useMirror)
+        }
+    }
+
+    private func toggleMirrorFromMenu() {
+        let updated = settingsStore.update { $0.useHFMirror.toggle() }
+        Task {
+            await transcriber.setUseHFMirror(updated.useHFMirror)
+            await refiner.setUseHFMirror(updated.useHFMirror)
+        }
+        let msg = updated.useHFMirror ? "✓ 已开启 hf-mirror.com 国内镜像" : "已切回 HuggingFace 官方源"
+        hud.showMessage(msg, autoHideAfter: 1.8)
+    }
+
+    private func copyLastRawTranscript() {
+        guard let raw = lastRawTranscript else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(raw, forType: .string)
+        hud.showMessage("✓ 已复制上次原始转写", autoHideAfter: 1.8)
     }
 
     private func toggleHUD() {
@@ -274,8 +371,10 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
         let cfg = settingsStore.current
         onboarding.show(
             initialModel: cfg.modelPreset,
+            initialRefiner: cfg.refinerPreset,
             initialUseMirror: cfg.useHFMirror,
             initialModelState: latestModelState,
+            initialRefinerState: latestRefinerState,
             onActivate: { [weak self] in
                 guard let self else { return false }
                 return self.hotkeyBridge.start()
@@ -290,6 +389,19 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
                     await self.transcriber.switchModel(to: preset, useMirror: useMirror)
                 }
             },
+            onSelectRefiner: { [weak self] preset, useMirror in
+                guard let self else { return }
+                _ = self.settingsStore.update {
+                    $0.refinerPreset = preset
+                    $0.useHFMirror = useMirror
+                }
+                if !preset.isEnabled {
+                    self.lastRawTranscript = nil
+                }
+                Task {
+                    await self.refiner.switchPreset(to: preset, useMirror: useMirror)
+                }
+            },
             onRetryDownload: { [weak self] useMirror in
                 guard let self else { return }
                 _ = self.settingsStore.update { $0.useHFMirror = useMirror }
@@ -297,11 +409,19 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
                     await self.transcriber.retryLoad(useMirror: useMirror)
                 }
             },
+            onRetryRefiner: { [weak self] useMirror in
+                guard let self else { return }
+                _ = self.settingsStore.update { $0.useHFMirror = useMirror }
+                Task {
+                    await self.refiner.retryLoad(useMirror: useMirror)
+                }
+            },
             onToggleMirror: { [weak self] useMirror in
                 guard let self else { return }
                 _ = self.settingsStore.update { $0.useHFMirror = useMirror }
                 Task {
                     await self.transcriber.setUseHFMirror(useMirror)
+                    await self.refiner.setUseHFMirror(useMirror)
                 }
             },
             onComplete: { [weak self] in
@@ -341,6 +461,11 @@ final class SayItAppDelegate: NSObject, NSApplicationDelegate, FeedbackSink {
             appVersion: (version?.isEmpty == false) ? version! : SayItCoreVersion.current,
             modelStatus: modelStatusText,
             activeModel: cfg.modelPreset,
+            refinerStatus: refinerStatusText,
+            activeRefiner: cfg.refinerPreset,
+            refinerFailed: refinerFailed,
+            useHFMirror: cfg.useHFMirror,
+            lastRawTranscript: lastRawTranscript,
             hotkeysDisplay: hotkeyEngine.display,
             hotkey1: hotkeyEngine.primarySpec,
             hotkey2: hotkeyEngine.secondarySpec,

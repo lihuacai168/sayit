@@ -7,6 +7,13 @@ BUILD_DIR="$ROOT_DIR/.build-xcode"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 APP_VERSION="${SAYIT_VERSION:-}"
+INSTALL_TO_APPS=false
+
+for arg in "$@"; do
+    case "$arg" in
+        --install) INSTALL_TO_APPS=true ;;
+    esac
+done
 
 if ! xcrun metal -v >/dev/null 2>&1; then
     echo "Error: Xcode Metal Toolchain is not installed." >&2
@@ -74,5 +81,18 @@ codesign --verify --deep --strict "$APP_BUNDLE"
 echo "==> Done! App bundle created at:"
 echo "    $APP_BUNDLE"
 echo ""
-echo "Run directly:   open \"$APP_BUNDLE\""
-echo "Install to Mac: cp -R \"$APP_BUNDLE\" /Applications/"
+
+if [[ "$INSTALL_TO_APPS" == "true" ]]; then
+    TARGET_APP="/Applications/$APP_NAME.app"
+    echo "==> Updating $TARGET_APP in-place (preserving macOS TCC permissions via '$SIGN_IDENTITY')..."
+    pkill -x "$APP_NAME" 2>/dev/null || true
+    sleep 0.3
+    mkdir -p "$TARGET_APP"
+    rsync -a --delete "$APP_BUNDLE/" "$TARGET_APP/"
+    codesign --verify --deep --strict "$TARGET_APP"
+    echo "==> Installed to $TARGET_APP. Launching..."
+    open "$TARGET_APP"
+else
+    echo "Run directly:   open \"$APP_BUNDLE\""
+    echo "Install to Mac: ./scripts/build-app.sh --install"
+fi

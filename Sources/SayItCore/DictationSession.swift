@@ -4,6 +4,7 @@ public enum SessionState: String, Sendable, Equatable {
     case idle
     case recording
     case transcribing
+    case refining
 }
 
 public enum SessionEvent: Sendable, Equatable {
@@ -11,8 +12,9 @@ public enum SessionEvent: Sendable, Equatable {
     case recordingStopped
     case recordingTooShort(durationSecs: Double)
     case transcribingStarted
+    case refiningStarted
     case emptyResult(durationSecs: Double, elapsedSecs: Double, peakLevel: Float, deviceName: String)
-    case transcribed(text: String, rawText: String, durationSecs: Double, elapsedSecs: Double)
+    case transcribed(text: String, rawText: String, wasRefined: Bool, durationSecs: Double, elapsedSecs: Double)
     case failed(reason: String)
 }
 
@@ -48,7 +50,7 @@ public protocol FeedbackSink: Sendable {
     func onSessionEvent(_ event: SessionEvent)
 }
 
-/// Core idle -> recording -> transcribing -> idle state machine.
+/// Core idle -> recording -> transcribing -> (refining ->) idle state machine.
 public final class DictationSession: @unchecked Sendable {
     public static let defaultMinDurationSecs: Double = 0.25
 
@@ -56,10 +58,12 @@ public final class DictationSession: @unchecked Sendable {
     private let dictionary: UserDictionary
     private let recorder: AudioRecorder
     private let transcriber: ASRTranscriber
+    private let refiner: (any TextRefiner)?
     private let inserter: TextInserter
     private let feedback: FeedbackSink
     private let clock: @Sendable () -> Double
     private let minDurationSecs: Double
+    private let refineTimeoutSecs: Double
 
     private let lock = NSLock()
     private var _state: SessionState = .idle
@@ -72,19 +76,23 @@ public final class DictationSession: @unchecked Sendable {
         dictionary: UserDictionary,
         recorder: AudioRecorder,
         transcriber: ASRTranscriber,
+        refiner: (any TextRefiner)? = nil,
         inserter: TextInserter,
         feedback: FeedbackSink,
         clock: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime },
-        minDurationSecs: Double = defaultMinDurationSecs
+        minDurationSecs: Double = defaultMinDurationSecs,
+        refineTimeoutSecs: Double = TextRefinerGuardrail.defaultTimeoutSecs
     ) {
         self.settingsStore = settingsStore
         self.dictionary = dictionary
         self.recorder = recorder
         self.transcriber = transcriber
+        self.refiner = refiner
         self.inserter = inserter
         self.feedback = feedback
         self.clock = clock
         self.minDurationSecs = minDurationSecs
+        self.refineTimeoutSecs = refineTimeoutSecs
     }
 
     public var state: SessionState {
@@ -119,7 +127,7 @@ public final class DictationSession: @unchecked Sendable {
 
         let transition: Transition = lock.withLock {
             switch _state {
-            case .transcribing:
+            case .transcribing, .refining:
                 return .ignore
             case .idle:
                 frames = []
@@ -195,7 +203,8 @@ public final class DictationSession: @unchecked Sendable {
             let compacted = AudioProcessing.compactAudioSilence(merged)
             let settings = settingsStore.current
             let lang = settings.language.isEmpty ? nil : settings.language
-            let hw = dictionary.hotwordsString()
+            let hotwords = dictionary.hotwordsList(limit: TextRefinerPrompt.maxHotwords)
+            let hw = hotwords.joined(separator: ", ")
             let request = TranscribeRequest(
                 samples: compacted,
                 sampleRate: AudioProcessing.sampleRate,
@@ -206,9 +215,9 @@ public final class DictationSession: @unchecked Sendable {
             let t0 = clock()
             let rawText = try await transcriber.transcribe(request)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let elapsed = clock() - t0
 
             guard !rawText.isEmpty else {
+                let elapsed = clock() - t0
                 feedback.onSessionEvent(.emptyResult(
                     durationSecs: duration,
                     elapsedSecs: elapsed,
@@ -218,10 +227,31 @@ public final class DictationSession: @unchecked Sendable {
                 return
             }
 
-            inserter.insert(rawText, restoreClipboard: settings.restoreClipboard)
+            let finalText: String
+            let wasRefined: Bool
+            if settings.refinerPreset.isEnabled, let refiner {
+                lock.withLock { _state = .refining }
+                feedback.onSessionEvent(.refiningStarted)
+                let outcome = await TextRefinerGuardrail.runWithFallback(
+                    rawTranscript: rawText,
+                    language: lang,
+                    hotwords: hotwords,
+                    refiner: refiner,
+                    timeoutSecs: refineTimeoutSecs
+                )
+                finalText = outcome.text
+                wasRefined = outcome.wasRefined
+            } else {
+                finalText = rawText
+                wasRefined = false
+            }
+
+            let elapsed = clock() - t0
+            inserter.insert(finalText, restoreClipboard: settings.restoreClipboard)
             feedback.onSessionEvent(.transcribed(
-                text: rawText,
+                text: finalText,
                 rawText: rawText,
+                wasRefined: wasRefined,
                 durationSecs: duration,
                 elapsedSecs: elapsed
             ))

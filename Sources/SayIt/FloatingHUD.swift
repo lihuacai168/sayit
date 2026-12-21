@@ -7,6 +7,11 @@ struct MenuSnapshot: Sendable {
     let appVersion: String
     let modelStatus: String
     let activeModel: ASRModelPreset
+    let refinerStatus: String
+    let activeRefiner: RefinerModelPreset
+    let refinerFailed: Bool
+    let useHFMirror: Bool
+    let lastRawTranscript: String?
     let hotkeysDisplay: String
     let hotkey1: String
     let hotkey2: String
@@ -21,6 +26,10 @@ struct MenuSnapshot: Sendable {
 struct MenuCallbacks {
     let onToggleRecord: () -> Void
     let onSelectModel: (ASRModelPreset) -> Void
+    let onSelectRefiner: (RefinerModelPreset) -> Void
+    let onRetryRefiner: () -> Void
+    let onToggleMirror: () -> Void
+    let onCopyLastRawTranscript: () -> Void
     let onToggleHUD: () -> Void
     let onToggleSound: () -> Void
     let onToggleRestoreClipboard: () -> Void
@@ -161,8 +170,13 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
     func setHUDVisible(_ visible: Bool) {
         hudVisible = visible
         if !visible {
-            panel.orderOut(nil)
+            hide()
         }
+    }
+
+    func hide() {
+        hideToken += 1
+        panel.orderOut(nil)
     }
 
     func setMenuBarTitle(_ title: String) {
@@ -295,6 +309,50 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
         model06B.target = self
         menu.addItem(model06B)
 
+        let refinerItem = NSMenuItem(title: "文本精修: \(snap.refinerStatus)", action: nil, keyEquivalent: "")
+        let refinerSubmenu = NSMenu()
+        for preset in RefinerModelPreset.allCases {
+            let item = NSMenuItem(
+                title: preset.displayName,
+                action: #selector(handleSelectRefiner(_:)),
+                keyEquivalent: ""
+            )
+            item.representedObject = preset.rawValue
+            item.state = snap.activeRefiner == preset ? .on : .off
+            item.target = self
+            refinerSubmenu.addItem(item)
+        }
+        refinerSubmenu.addItem(.separator())
+        if snap.refinerFailed {
+            let retryItem = NSMenuItem(
+                title: "重试下载精修模型",
+                action: #selector(handleRetryRefiner),
+                keyEquivalent: ""
+            )
+            retryItem.target = self
+            refinerSubmenu.addItem(retryItem)
+        }
+        let mirrorItem = NSMenuItem(
+            title: "下载使用国内镜像 (hf-mirror.com)",
+            action: #selector(handleToggleMirror),
+            keyEquivalent: ""
+        )
+        mirrorItem.state = snap.useHFMirror ? .on : .off
+        mirrorItem.target = self
+        refinerSubmenu.addItem(mirrorItem)
+        refinerItem.submenu = refinerSubmenu
+        menu.addItem(refinerItem)
+
+        if snap.lastRawTranscript != nil {
+            let copyRawItem = NSMenuItem(
+                title: "复制上次原始转写",
+                action: #selector(handleCopyLastRawTranscript),
+                keyEquivalent: ""
+            )
+            copyRawItem.target = self
+            menu.addItem(copyRawItem)
+        }
+
         menu.addItem(.separator())
 
         let hkHeader = NSMenuItem(title: "快捷键: \(snap.hotkeysDisplay)", action: nil, keyEquivalent: "")
@@ -364,6 +422,14 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
     @objc private func handleToggleRecord() { callbacks?.onToggleRecord() }
     @objc private func handleSelectModel17B() { callbacks?.onSelectModel(.large17B) }
     @objc private func handleSelectModel06B() { callbacks?.onSelectModel(.small06B) }
+    @objc private func handleSelectRefiner(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = RefinerModelPreset(rawValue: raw) else { return }
+        callbacks?.onSelectRefiner(preset)
+    }
+    @objc private func handleRetryRefiner() { callbacks?.onRetryRefiner() }
+    @objc private func handleToggleMirror() { callbacks?.onToggleMirror() }
+    @objc private func handleCopyLastRawTranscript() { callbacks?.onCopyLastRawTranscript() }
     @objc private func handleToggleHUD() { callbacks?.onToggleHUD() }
     @objc private func handleToggleSound() { callbacks?.onToggleSound() }
     @objc private func handleToggleRestoreClipboard() { callbacks?.onToggleRestoreClipboard() }
