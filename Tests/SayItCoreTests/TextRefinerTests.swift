@@ -170,4 +170,5 @@ final class TextRefinerTests: XCTestCase {
         let migratedStore = SettingsStore(defaults: suite)
         XCTAssertEqual(migratedStore.current.refinerPreset, .large4B)
         XCTAssertEqual(migratedStore.current.refinerPreset.rawValue, "mlx-community/Qwen3-4B-Instruct-2507-4bit")
+    }
 }
