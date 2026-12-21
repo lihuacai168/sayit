@@ -26,8 +26,9 @@ public actor MLXTranscriber: ASRTranscriber {
     private var activePreset: ASRModelPreset
     private var useHFMirror: Bool
     private var model: Qwen3ASRModel?
-    private var loadingTask: Task<Void, Error>?
-    private var generation: Int = 0
+    private var loadedPreset: ASRModelPreset?
+    private var tasksByPreset: [ASRModelPreset: Task<Void, Error>] = [:]
+    private var lastProgressByPreset: [ASRModelPreset: (Double, String)] = [:]
     private var state: LoadState
     private let onStateChange: (@Sendable (LoadState) -> Void)?
 
@@ -52,33 +53,46 @@ public actor MLXTranscriber: ASRTranscriber {
 
     /// Preloads the active model weights in the background. Safe to call multiple times.
     public func preload() {
-        guard model == nil, loadingTask == nil else { return }
+        if model != nil, loadedPreset == activePreset { return }
+        if tasksByPreset[activePreset] != nil { return }
         _ = startLoadingTask(preset: activePreset, useMirror: useHFMirror)
     }
 
-    /// Switches to a different model preset, unloading the previous model first to free RAM.
+    /// Switches to a different model preset without cancelling any in-flight download
+    /// for the previous preset (the previous download continues in the background to disk cache).
     public func switchModel(to preset: ASRModelPreset, useMirror: Bool) {
         self.useHFMirror = useMirror
-        if preset == activePreset, model != nil {
+        if preset == activePreset, model != nil, loadedPreset == preset {
             return
         }
-        if preset == activePreset, loadingTask != nil {
-            return
-        }
-        loadingTask?.cancel()
-        loadingTask = nil
-        model = nil
+
         activePreset = preset
+        if loadedPreset != preset {
+            model = nil
+            loadedPreset = nil
+        }
+
+        // If this preset is already downloading in the background, re-attach UI to it
+        if tasksByPreset[preset] != nil {
+            let cached = lastProgressByPreset[preset] ?? (0.0, "正在继续下载 \(preset.displayName)...")
+            setState(.loading(preset: preset, progress: cached.0, message: cached.1))
+            return
+        }
+
         _ = startLoadingTask(preset: preset, useMirror: useMirror)
     }
 
     /// Retries loading the current preset (e.g. after toggling mirror or fixing network).
     public func retryLoad(useMirror: Bool) {
         self.useHFMirror = useMirror
-        loadingTask?.cancel()
-        loadingTask = nil
-        model = nil
-        _ = startLoadingTask(preset: activePreset, useMirror: useMirror)
+        let preset = activePreset
+        tasksByPreset[preset]?.cancel()
+        tasksByPreset[preset] = nil
+        if loadedPreset == preset {
+            model = nil
+            loadedPreset = nil
+        }
+        _ = startLoadingTask(preset: preset, useMirror: useMirror)
     }
 
     public func setUseHFMirror(_ enabled: Bool) {
@@ -100,13 +114,14 @@ public actor MLXTranscriber: ASRTranscriber {
     }
 
     private func ensureModelLoaded() async throws -> Qwen3ASRModel {
-        if let model { return model }
-        if let task = loadingTask {
+        let target = activePreset
+        if let model, loadedPreset == target { return model }
+        if let task = tasksByPreset[target] {
             try await task.value
-            if let model { return model }
+            if let model, loadedPreset == target { return model }
         }
-        try await startLoadingTask(preset: activePreset, useMirror: useHFMirror).value
-        guard let model else {
+        try await startLoadingTask(preset: target, useMirror: useHFMirror).value
+        guard let model, loadedPreset == target else {
             throw NSError(
                 domain: "SayIt.MLX",
                 code: -1,
@@ -117,11 +132,12 @@ public actor MLXTranscriber: ASRTranscriber {
     }
 
     private func startLoadingTask(preset: ASRModelPreset, useMirror: Bool) -> Task<Void, Error> {
-        generation += 1
-        let expectedGen = generation
-        let stateHandler = onStateChange
         Self.applyMirrorEnvironment(useMirror)
-        setState(.loading(preset: preset, progress: 0.0, message: "正在准备 \(preset.displayName)..."))
+        let initialMsg = "正在准备 \(preset.displayName)..."
+        lastProgressByPreset[preset] = (0.0, initialMsg)
+        if activePreset == preset {
+            setState(.loading(preset: preset, progress: 0.0, message: initialMsg))
+        }
 
         let task = Task<Void, Error>(priority: .userInitiated) {
             let localSnapshot = Self.findExistingHuggingFaceSnapshot(modelId: preset.rawValue)
@@ -134,7 +150,7 @@ public actor MLXTranscriber: ASRTranscriber {
                         let mb = Double(bytes) / (1024.0 * 1024.0)
                         let pct = min(0.78, (mb / estMB) * 0.78)
                         let msg = String(format: "正在下载权重... %.0f MB / ~%.0f MB", mb, estMB)
-                        stateHandler?(.loading(preset: preset, progress: pct, message: msg))
+                        await self.reportProgress(preset: preset, progress: pct, message: msg)
                     }
                     try? await Task.sleep(for: .milliseconds(500))
                 }
@@ -144,44 +160,65 @@ public actor MLXTranscriber: ASRTranscriber {
 
             do {
                 let t0 = ProcessInfo.processInfo.systemUptime
+                let onProgress: @Sendable (Double, String) -> Void = { [weak self] progress, status in
+                    if progress >= 0.80 || localSnapshot != nil {
+                        monitorTask?.cancel()
+                        Task.detached { [weak self] in
+                            await self?.reportProgress(preset: preset, progress: progress, message: status)
+                        }
+                    }
+                }
 
                 let loaded = try await Qwen3ASRModel.fromPretrained(
                     modelId: preset.rawValue,
                     cacheDir: localSnapshot,
                     offlineMode: localSnapshot != nil,
-                    progressHandler: { progress, status in
-                        if progress >= 0.80 || localSnapshot != nil {
-                            monitorTask?.cancel()
-                            stateHandler?(.loading(preset: preset, progress: progress, message: status))
-                        }
-                    }
+                    progressHandler: onProgress
                 )
                 try Task.checkCancellation()
                 let loadMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
-                self.finishLoading(model: loaded, preset: preset, loadMs: loadMs, generation: expectedGen)
+                self.finishLoading(model: loaded, preset: preset, loadMs: loadMs)
             } catch is CancellationError {
+                self.clearTask(for: preset)
                 throw CancellationError()
             } catch {
-                self.failLoading(preset: preset, error: error, generation: expectedGen)
+                self.failLoading(preset: preset, error: error)
                 throw error
             }
         }
 
-        loadingTask = task
+        tasksByPreset[preset] = task
         return task
     }
 
-    private func finishLoading(model: Qwen3ASRModel, preset: ASRModelPreset, loadMs: Int, generation: Int) {
-        guard generation == self.generation else { return }
+    private func reportProgress(preset: ASRModelPreset, progress: Double, message: String) {
+        lastProgressByPreset[preset] = (progress, message)
+        if activePreset == preset {
+            setState(.loading(preset: preset, progress: progress, message: message))
+        }
+    }
+
+    private func finishLoading(model: Qwen3ASRModel, preset: ASRModelPreset, loadMs: Int) {
+        tasksByPreset[preset] = nil
+        lastProgressByPreset[preset] = nil
+        // Only keep the model in RAM if it is still the active preset;
+        // otherwise weights remain cached on disk for instant future switching.
+        guard activePreset == preset else { return }
         self.model = model
-        self.loadingTask = nil
+        self.loadedPreset = preset
         setState(.ready(preset: preset, loadMs: loadMs))
     }
 
-    private func failLoading(preset: ASRModelPreset, error: Error, generation: Int) {
-        guard generation == self.generation else { return }
-        self.loadingTask = nil
+    private func failLoading(preset: ASRModelPreset, error: Error) {
+        tasksByPreset[preset] = nil
+        lastProgressByPreset[preset] = nil
+        guard activePreset == preset else { return }
         setState(.failed(preset: preset, reason: error.localizedDescription))
+    }
+
+    private func clearTask(for preset: ASRModelPreset) {
+        tasksByPreset[preset] = nil
+        lastProgressByPreset[preset] = nil
     }
 
     private static func applyMirrorEnvironment(_ enabled: Bool) {
