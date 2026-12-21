@@ -239,10 +239,12 @@ public final class DictationSession: @unchecked Sendable {
                     refiner: refiner,
                     timeoutSecs: refineTimeoutSecs
                 )
-                finalText = outcome.text
+                finalText = outcome.wasRefined
+                    ? outcome.text
+                    : TextRefinerGuardrail.normalizeNumericUnits(outcome.text)
                 wasRefined = outcome.wasRefined
             } else {
-                finalText = rawText
+                finalText = TextRefinerGuardrail.normalizeNumericUnits(rawText)
                 wasRefined = false
             }
 

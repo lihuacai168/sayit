@@ -250,23 +250,25 @@ private struct ModelSetupCard: View {
                 }
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 ForEach(ASRModelPreset.allCases) { preset in
                     let isSelected = state.selectedModel == preset
                     Button {
                         state.chooseModel(preset)
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack {
+                            HStack(spacing: 6) {
                                 Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
                                     .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                                Text(preset.displayName)
+                                Text(asrCardTitle(for: preset))
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.primary)
+                                    .lineLimit(1)
                             }
                             Text(preset.sizeHint)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(2)
                                 .padding(.leading, 22)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -367,6 +369,14 @@ private struct ModelSetupCard: View {
         case .ready: return .green
         case .failed: return .red
         case .loading, .idle: return .blue
+        }
+    }
+
+    private func asrCardTitle(for preset: ASRModelPreset) -> String {
+        switch preset {
+        case .large17B: return "1.7B (8-bit 高精度)"
+        case .large17B4Bit: return "1.7B (4-bit 均衡)"
+        case .small06B: return "0.6B (轻量极速)"
         }
     }
 }

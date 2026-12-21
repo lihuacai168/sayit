@@ -17,6 +17,17 @@ struct SayItMain {
             return
         }
 
+        if CommandLine.arguments.contains("--benchmark-asr") {
+            let args = CommandLine.arguments
+            let mainRunLoop = CFRunLoopGetMain()
+            Task.detached(priority: .userInitiated) {
+                await ASRBenchmark.run(args: args)
+                CFRunLoopStop(mainRunLoop)
+            }
+            CFRunLoopRun()
+            return
+        }
+
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = SayItAppDelegate()

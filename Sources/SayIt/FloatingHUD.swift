@@ -291,23 +291,17 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let model17B = NSMenuItem(
-            title: "模型: \(ASRModelPreset.large17B.displayName)",
-            action: #selector(handleSelectModel17B),
-            keyEquivalent: ""
-        )
-        model17B.state = snap.activeModel == .large17B ? .on : .off
-        model17B.target = self
-        menu.addItem(model17B)
-
-        let model06B = NSMenuItem(
-            title: "模型: \(ASRModelPreset.small06B.displayName)",
-            action: #selector(handleSelectModel06B),
-            keyEquivalent: ""
-        )
-        model06B.state = snap.activeModel == .small06B ? .on : .off
-        model06B.target = self
-        menu.addItem(model06B)
+        for preset in ASRModelPreset.allCases {
+            let item = NSMenuItem(
+                title: "模型: \(preset.displayName)",
+                action: #selector(handleSelectModel(_:)),
+                keyEquivalent: ""
+            )
+            item.representedObject = preset.rawValue
+            item.state = snap.activeModel == preset ? .on : .off
+            item.target = self
+            menu.addItem(item)
+        }
 
         let refinerItem = NSMenuItem(title: "文本精修: \(snap.refinerStatus)", action: nil, keyEquivalent: "")
         let refinerSubmenu = NSMenu()
@@ -420,8 +414,11 @@ final class FloatingHUD: NSObject, NSMenuDelegate {
     }
 
     @objc private func handleToggleRecord() { callbacks?.onToggleRecord() }
-    @objc private func handleSelectModel17B() { callbacks?.onSelectModel(.large17B) }
-    @objc private func handleSelectModel06B() { callbacks?.onSelectModel(.small06B) }
+    @objc private func handleSelectModel(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = ASRModelPreset(rawValue: raw) else { return }
+        callbacks?.onSelectModel(preset)
+    }
     @objc private func handleSelectRefiner(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let preset = RefinerModelPreset(rawValue: raw) else { return }

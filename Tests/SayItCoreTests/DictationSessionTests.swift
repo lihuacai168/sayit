@@ -215,4 +215,78 @@ final class DictationSessionTests: XCTestCase {
         XCTAssertEqual(transcribedEvent?.1, "嗯明天开会")
         XCTAssertEqual(transcribedEvent?.2, false)
     }
+
+    func testPureASRNormalizesChineseNumeralsWithTechUnits() async throws {
+        let suite = UserDefaults(suiteName: "sayit.test.\(UUID().uuidString)")!
+        let settings = SettingsStore(defaults: suite)
+        // Refiner stays .off (pure ASR mode)
+        let dictURL = FileManager.default.temporaryDirectory.appendingPathComponent("empty-\(UUID().uuidString).json")
+        let dict = UserDictionary(url: dictURL)
+        let recorder = MockRecorder()
+        let transcriber = MockTranscriber()
+        transcriber.resultText = "这个四B模型在十六GB内存上占二点三GB，多占一点内存"
+        let refiner = MockRefiner()
+        let inserter = MockInserter()
+        let feedback = MockFeedback()
+
+        let session = DictationSession(
+            settingsStore: settings,
+            dictionary: dict,
+            recorder: recorder,
+            transcriber: transcriber,
+            refiner: refiner,
+            inserter: inserter,
+            feedback: feedback
+        )
+
+        let chunk = (0..<8_000).map { i in Float(0.2 * sin(2.0 * .pi * 440.0 * Double(i) / 16_000.0)) }
+        await session.runTranscription(frames: [chunk], duration: 1.0)
+
+        XCTAssertEqual(refiner.callCount, 0)
+        XCTAssertEqual(inserter.inserted.first?.0, "这个4B模型在16GB内存上占2.3GB，多占一点内存")
+
+        let transcribedEvent = feedback.events.compactMap { event -> (String, String, Bool)? in
+            if case .transcribed(let text, let rawText, let wasRefined, _, _) = event {
+                return (text, rawText, wasRefined)
+            }
+            return nil
+        }.first
+        XCTAssertEqual(transcribedEvent?.0, "这个4B模型在16GB内存上占2.3GB，多占一点内存")
+        XCTAssertEqual(transcribedEvent?.1, "这个四B模型在十六GB内存上占二点三GB，多占一点内存")
+        XCTAssertEqual(transcribedEvent?.2, false)
+    }
+
+    func testRefinerFallbackStillNormalizesNumericUnits() async throws {
+        let suite = UserDefaults(suiteName: "sayit.test.\(UUID().uuidString)")!
+        let settings = SettingsStore(defaults: suite)
+        settings.update { $0.refinerPreset = .small06B }
+
+        let dictURL = FileManager.default.temporaryDirectory.appendingPathComponent("empty-\(UUID().uuidString).json")
+        let dict = UserDictionary(url: dictURL)
+        let recorder = MockRecorder()
+        let transcriber = MockTranscriber()
+        transcriber.resultText = "我觉得四B够用了"
+
+        struct Boom: Error {}
+        let refiner = MockRefiner()
+        refiner.handler = { _ in throw Boom() }
+
+        let inserter = MockInserter()
+        let feedback = MockFeedback()
+
+        let session = DictationSession(
+            settingsStore: settings,
+            dictionary: dict,
+            recorder: recorder,
+            transcriber: transcriber,
+            refiner: refiner,
+            inserter: inserter,
+            feedback: feedback
+        )
+
+        let chunk = (0..<8_000).map { i in Float(0.2 * sin(2.0 * .pi * 440.0 * Double(i) / 16_000.0)) }
+        await session.runTranscription(frames: [chunk], duration: 1.0)
+
+        XCTAssertEqual(inserter.inserted.first?.0, "我觉得4B够用了")
+    }
 }

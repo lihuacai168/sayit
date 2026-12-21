@@ -79,6 +79,11 @@ final class TextRefinerTests: XCTestCase {
             TextRefinerGuardrail.normalizeNumericUnits("Qwen3四B模型"),
             "Qwen3 4B模型"
         )
+        // Space-split units occasionally emitted by 4-bit ASR (e.g. "十六 G B" -> "16GB")
+        XCTAssertEqual(
+            TextRefinerGuardrail.normalizeNumericUnits("在十六 G B 内存上占二点三 G B，响应三百 m s。"),
+            "在16GB 内存上占2.3GB，响应300ms。"
+        )
         // Applied automatically during sanitize()
         XCTAssertEqual(
             TextRefinerGuardrail.sanitize("<think>ok</think>我觉得四B够用了。"),
@@ -157,9 +162,13 @@ final class TextRefinerTests: XCTestCase {
         let store1 = SettingsStore(defaults: suite)
         XCTAssertEqual(store1.current.refinerPreset, .off)
 
-        store1.update { $0.refinerPreset = .medium17B }
+        store1.update {
+            $0.refinerPreset = .medium17B
+            $0.modelPreset = .large17B4Bit
+        }
         let store2 = SettingsStore(defaults: suite)
         XCTAssertEqual(store2.current.refinerPreset, .medium17B)
+        XCTAssertEqual(store2.current.modelPreset, .large17B4Bit)
     }
 
     func testSettingsStoreMigratesLegacyQwen34BRefinerPreset() {

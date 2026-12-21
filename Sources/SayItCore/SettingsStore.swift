@@ -2,34 +2,39 @@ import Foundation
 
 public enum ASRModelPreset: String, CaseIterable, Sendable, Equatable, Identifiable {
     case large17B = "mlx-community/Qwen3-ASR-1.7B-8bit"
+    case large17B4Bit = "mlx-community/Qwen3-ASR-1.7B-4bit"
     case small06B = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .large17B: return "Qwen3-ASR 1.7B (高精度)"
+        case .large17B: return "Qwen3-ASR 1.7B (8-bit 高精度)"
+        case .large17B4Bit: return "Qwen3-ASR 1.7B (4-bit 均衡)"
         case .small06B: return "Qwen3-ASR 0.6B (轻量极速)"
         }
     }
 
     public var shortName: String {
         switch self {
-        case .large17B: return "1.7B"
+        case .large17B: return "1.7B (8-bit)"
+        case .large17B4Bit: return "1.7B (4-bit)"
         case .small06B: return "0.6B"
         }
     }
 
     public var sizeHint: String {
         switch self {
-        case .large17B: return "约 1.8 GB · 8-bit · 推荐 16GB+ 内存"
+        case .large17B: return "约 2.3 GB · 8-bit · 推荐 16GB+ 内存"
+        case .large17B4Bit: return "约 1.5 GB · 4-bit · 省内存推荐"
         case .small06B: return "约 700 MB · 4-bit · 适合 8GB/16GB 内存"
         }
     }
 
     public var estimatedSizeMB: Double {
         switch self {
-        case .large17B: return 1850.0
+        case .large17B: return 2350.0
+        case .large17B4Bit: return 1535.0
         case .small06B: return 700.0
         }
     }
